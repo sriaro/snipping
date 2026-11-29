@@ -691,10 +691,13 @@ fn outcome(state: i32, result: windows::core::Result<windows::Management::Deploy
     Err(detail.filter(|d| !d.is_empty()).unwrap_or_else(|| format!("deployment ended in state {state}")))
 }
 
+fn strip_extended_prefix(text: &str) -> String {
+    text.strip_prefix(r"\\?\UNC\").map(|rest| format!(r"\\{rest}")).unwrap_or_else(|| text.strip_prefix(r"\\?\").unwrap_or(text).to_string())
+}
+
 fn uri(path: &Path) -> Result<windows::Foundation::Uri, String> {
     let text = path.to_str().ok_or_else(|| format!("{} is not a Unicode path", path.display()))?;
-    let text = text.strip_prefix(r"\\?\UNC\").map(|rest| format!(r"\\{rest}")).unwrap_or_else(|| text.strip_prefix(r"\\?\").unwrap_or(text).to_string());
-    windows::Foundation::Uri::CreateUri(&windows::core::HSTRING::from(text)).map_err(|e| e.message())
+    windows::Foundation::Uri::CreateUri(&windows::core::HSTRING::from(strip_extended_prefix(text))).map_err(|e| e.message())
 }
 fn command_line(process: windows::Win32::Foundation::HANDLE) -> Option<String> {
     #[link(name = "ntdll")]
@@ -718,7 +721,7 @@ fn command_line(process: windows::Win32::Foundation::HANDLE) -> Option<String> {
     if bytes == 0 {
         return Some(String::new());
     }
-    if text < start || !text.is_multiple_of(2) || text + bytes > end {
+    if text < start || !text.is_multiple_of(2) || text.checked_add(bytes).is_none_or(|t| t > end) {
         return None;
     }
     Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text as *const u16, bytes / 2) }))
@@ -749,7 +752,7 @@ fn end_servers(exe_name: &std::ffi::OsStr) -> usize {
     let Ok(exe) = std::env::current_exe() else {
         return 0;
     };
-    let current = exe.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    let current = strip_extended_prefix(&exe.to_string_lossy());
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return 0;
     };
@@ -763,7 +766,7 @@ fn end_servers(exe_name: &std::ffi::OsStr) -> usize {
         if entry.th32ProcessID != me && name.eq_ignore_ascii_case(want) {
             let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
             if let Ok(process) = unsafe { OpenProcess(access, false, entry.th32ProcessID) } {
-                let same = process_image(process).is_some_and(|image| image.trim_start_matches(r"\\?\").eq_ignore_ascii_case(&current));
+                let same = process_image(process).is_some_and(|image| strip_extended_prefix(&image).eq_ignore_ascii_case(&current));
                 if same {
                     let server = command_line(process).is_some_and(|c| is_server_command_line(&c));
                     if server && unsafe { TerminateProcess(process, 1) }.is_ok() {

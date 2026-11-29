@@ -1,6 +1,5 @@
 use crate::convert::{MAX_DECODE_PIXELS, MAX_DECODE_SIDE, check_size, pixel_buffer};
 use anyhow::{Context, Result, anyhow, bail};
-use std::path::Path;
 
 type Rgba = (Vec<u8>, u32, u32);
 
@@ -117,11 +116,13 @@ fn hevc_unsupported(file: &heic::heif::HeifContainer<'_>, item: &heic::heif::Ite
     }
     let data = file.get_item_data(item.id).ok()?;
     let size = usize::from(config.length_size_minus_one) + 1;
-    let mut at = 0;
+    let mut at: usize = 0;
     let in_data = std::iter::from_fn(|| {
-        let len = data.get(at..at + size)?.iter().fold(0, |n, &b| n << 8 | usize::from(b));
-        let unit = data.get(at + size..at + size + len)?;
-        at += size + len;
+        let len_end = at.checked_add(size)?;
+        let len = data.get(at..len_end)?.iter().try_fold(0usize, |n, &b| n.checked_shl(8).map(|v| v | usize::from(b)))?;
+        let unit_end = len_end.checked_add(len)?;
+        let unit = data.get(len_end..unit_end)?;
+        at = unit_end;
         Some(unit)
     });
     let mut slices = 0;
@@ -391,25 +392,18 @@ pub fn svg(bytes: &[u8]) -> Result<Rgba> {
     Ok((data, w, h))
 }
 
-pub fn raw(path: &Path, bytes: &[u8]) -> Result<Rgba> {
-    let source = match rawloader::decode(&mut std::io::Cursor::new(bytes)) {
-        Ok(img) => imagepipe::ImageSource::Raw(img),
-        Err(_) => match image::ImageFormat::from_path(path).and_then(|f| image::load_from_memory_with_format(bytes, f)) {
-            Ok(img) => imagepipe::ImageSource::Other(img),
-            Err(_) => bail!("RAW: imagepipe: Don't know how to decode image"),
-        },
-    };
-    let mut pipeline = imagepipe::Pipeline::new_from_source(source).map_err(|e| anyhow!("RAW: {e}"))?;
-    if let imagepipe::ImageSource::Raw(img) = &pipeline.globals.image {
-        let w = u32::try_from(img.width).map_err(|_| anyhow!("RAW: the picture is too large"))?;
-        let h = u32::try_from(img.height).map_err(|_| anyhow!("RAW: the picture is too large"))?;
-        check_size(w, h)?;
-        if img.orientation.to_u16() == 7 {
-            (pipeline.ops.transform.fliph, pipeline.ops.transform.flipv) = (false, true);
-        }
-        neutral_at_d65(&mut pipeline.ops.tolab);
+pub fn raw(bytes: &[u8]) -> Result<Rgba> {
+    let img = rawloader::decode(&mut std::io::Cursor::new(bytes)).map_err(|_| anyhow!("RAW: imagepipe: Don't know how to decode image"))?;
+    let w = u32::try_from(img.width).map_err(|_| anyhow!("RAW: the picture is too large"))?;
+    let h = u32::try_from(img.height).map_err(|_| anyhow!("RAW: the picture is too large"))?;
+    check_size(w, h)?;
+    let transverse = img.orientation.to_u16() == 7;
+    let mut pipeline = imagepipe::Pipeline::new(img);
+    if transverse {
+        (pipeline.ops.transform.fliph, pipeline.ops.transform.flipv) = (false, true);
     }
-    let img = pipeline.output_8bit(None).map_err(|e| anyhow!("RAW: {e}"))?;
+    neutral_at_d65(&mut pipeline.ops.tolab);
+    let img = pipeline.output_8bit();
     let (w, h) = (img.width as u32, img.height as u32);
     check_size(w, h)?;
     if img.data.len() < w as usize * h as usize * 3 {

@@ -515,7 +515,10 @@ impl St {
 
     fn resize_dib(&mut self) -> Option<()> {
         let m = (MARGIN * self.scale).round() as i32;
-        let (ww, wh) = (self.body[2] + 2 * m, self.body[3] + 2 * m);
+        let (ww, wh) = (self.body[2].checked_add(2 * m)?, self.body[3].checked_add(2 * m)?);
+        if ww <= 0 || wh <= 0 {
+            return None;
+        }
         if self.size == (ww, wh) && !self.bits.is_null() {
             return Some(());
         }
@@ -523,12 +526,17 @@ impl St {
             if !self.dc.is_invalid() {
                 let _ = DeleteDC(self.dc);
                 let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+                self.dc = HDC::default();
+                self.bmp = HBITMAP::default();
+                self.bits = std::ptr::null_mut();
+                self.size = (0, 0);
             }
             let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
             let Some((bmp, bits)) = menu::make_dib(dc, ww, wh) else {
                 let _ = DeleteDC(dc);
-                self.dc = HDC::default();
-                self.bits = std::ptr::null_mut();
                 return None;
             };
             SelectObject(dc, HGDIOBJ(bmp.0));
@@ -645,10 +653,10 @@ impl St {
 
     fn render(&mut self) {
         let Some(pix) = self.draw() else { return };
-        if self.bits.is_null() {
+        if self.bits.is_null() || self.size.0 <= 0 || self.size.1 <= 0 {
             return;
         }
-        let n = (self.size.0 * self.size.1) as usize * 4;
+        let n = (self.size.0 as usize) * (self.size.1 as usize) * 4;
         let dst = unsafe { std::slice::from_raw_parts_mut(self.bits as *mut u8, n.min(pix.data().len())) };
         menu::rgba_to_bgra(dst, pix.data());
         self.present();

@@ -833,6 +833,10 @@ pub(crate) fn grab_backdrop(x: i32, y: i32, w: i32, h: i32, s: f32) -> Option<Pi
             return None;
         }
         let mem = CreateCompatibleDC(Some(screen));
+        if mem.is_invalid() {
+            ReleaseDC(None, screen);
+            return None;
+        }
         let mut ok = false;
         if let Some((bmp, bits)) = make_dib(mem, w, h) {
             let old = SelectObject(mem, HGDIOBJ(bmp.0));
@@ -1006,6 +1010,12 @@ fn open_level(entries: Vec<Entry>, at: (i32, i32), x_left: i32, parent_row: Opti
         return false;
     };
     let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return false;
+    }
     let Some((bmp, bits)) = make_dib(dc, ww, wh) else {
         unsafe {
             let _ = DeleteDC(dc);

@@ -153,8 +153,12 @@ fn rgb_of(rgba: &[u8], bg: [u8; 3]) -> Result<Vec<u8>> {
     let mut out = pixel_capacity(rgba.len() / 4 * 3)?;
     for p in rgba.as_chunks::<4>().0.iter() {
         let a = p[3] as u32;
-        for k in 0..3 {
-            out.push(((p[k] as u32 * a + bg[k] as u32 * (255 - a) + 127) / 255) as u8);
+        if a == 255 {
+            out.extend_from_slice(&p[..3]);
+        } else {
+            for k in 0..3 {
+                out.push(((p[k] as u32 * a + bg[k] as u32 * (255 - a) + 127) / 255) as u8);
+            }
         }
     }
     Ok(out)
@@ -216,7 +220,8 @@ pub fn resize(rgba: Vec<u8>, w: u32, h: u32, mode: ResizeMode, filter: ResizeFil
     check_resized(nw, nh)?;
     let opaque = is_opaque(&rgba);
     let mut src = Image::from_vec_u8(w, h, rgba, PixelType::U8x4).map_err(|e| anyhow!("resize: {e}"))?;
-    let mut dst = Image::new(nw, nh, PixelType::U8x4);
+    let out = pixel_buffer(nw as usize * nh as usize * 4, 0u8)?;
+    let mut dst = Image::from_vec_u8(nw, nh, out, PixelType::U8x4).map_err(|e| anyhow!("resize: {e}"))?;
     let muldiv = MulDiv::default();
     if !opaque {
         muldiv.multiply_alpha_inplace_typed(&mut src.image_view_mut::<U8x4>().ok_or_else(|| anyhow!("resize: pixel type"))?).map_err(|e| anyhow!("resize: {e}"))?;
@@ -432,7 +437,7 @@ fn reader_for(path: &Path, head: &[u8]) -> Reader {
 fn decode_bytes(path: &Path, bytes: Vec<u8>) -> Result<Picture> {
     let mut pic = match reader_for(path, &bytes) {
         Reader::Webp => decode_webp(&bytes)?,
-        Reader::Raw => plain(eight(crate::readers::raw(path, &bytes))?),
+        Reader::Raw => plain(eight(crate::readers::raw(&bytes))?),
         Reader::Heic => crate::readers::heic_any(&bytes)?,
         Reader::Jpeg2000 => plain(eight(crate::readers::jpeg2000(&bytes))?),
         Reader::Psd => plain(eight(crate::readers::psd(&bytes))?),
@@ -793,7 +798,7 @@ fn read_answer<R: std::io::Read>(out: &mut R, anim: Option<&mut dyn crate::anim:
         if n > (8 << 20) {
             bail!("the colour profile is too large");
         }
-        let mut b = vec![0u8; n];
+        let mut b = pixel_buffer(n, 0u8)?;
         out.read_exact(&mut b).map_err(|_| crashed())?;
         Ok(Some(b))
     };
@@ -1699,18 +1704,17 @@ impl Source {
 
 fn safe_name(s: &str) -> String {
     let t: String = s.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
-    let t = t.trim().trim_end_matches('.').to_string();
     let mut units = 0;
-    let t: String = if t.is_empty() {
-        "image".to_string()
-    } else {
-        t.chars()
-            .take_while(|c| {
-                units += c.len_utf16();
-                units <= 150
-            })
-            .collect()
-    };
+    let t: String = t
+        .trim()
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 150
+        })
+        .collect();
+    let t = t.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let t = if t.is_empty() { "image".to_string() } else { t.to_string() };
     let base = t.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.as_bytes()[3].is_ascii_digit());
     if device { format!("_{t}") } else { t }
@@ -1903,19 +1907,6 @@ pub enum Outcome {
     Failed(String),
 }
 
-fn make_pixel_bytes(src: &Source, p: &Params) -> Result<(u32, u32, Vec<u8>)> {
-    if let Source::File(path) = src
-        && p.animation
-        && matches!(p.kind, Kind::Gif | Kind::Webp)
-    {
-        let mut out = std::io::Cursor::new(Vec::new());
-        if let Some((w, h)) = crate::anim::convert(path, p, &mut out, &|| false)? {
-            return Ok((w, h, out.into_inner()));
-        }
-    }
-    make_still_bytes(src, p, &|| false)
-}
-
 fn write_animation<'a>(src: &Source, p: &Params, dir: &Path, made: &'a Folders, stop: &Stop) -> Result<Option<(u32, u32, PartFile<'a>)>> {
     let Source::File(path) = src else {
         return Ok(None);
@@ -1933,6 +1924,10 @@ fn make_still_bytes(src: &Source, p: &Params, stop: &Stop) -> Result<(u32, u32, 
         Source::File(path) => guarded("decoding", || decode_unguarded(path, stop))?,
         Source::Pixels { rgba, w, h, .. } => plain(Decoded::Eight((**rgba).clone(), *w, *h)),
     };
+    encode_still_picture(pic, p, stop)
+}
+
+fn encode_still_picture(pic: Picture, p: &Params, stop: &Stop) -> Result<(u32, u32, Vec<u8>)> {
     check_cancelled(stop)?;
     let icc = pic.icc;
     let (rgba, w, h, icc) = match pic.px {
@@ -1979,21 +1974,69 @@ pub fn estimate(src: &Source, p: &Params) -> Result<Estimate> {
 }
 
 fn estimate_unguarded(src: &Source, p: &Params) -> Result<Estimate> {
-    let (mut reference, mut w, mut h, icc) = match src {
-        Source::File(path) => {
-            let pic = decode_picture(path)?;
-            let (px, w, h) = pic.px.into_8bit()?;
-            (px, w, h, pic.icc)
-        }
-        Source::Pixels { rgba, w, h, .. } => ((**rgba).clone(), *w, *h, None),
+    let pic = match src {
+        Source::File(path) => decode_picture(path)?,
+        Source::Pixels { rgba, w, h, .. } => plain(Decoded::Eight((**rgba).clone(), *w, *h)),
     };
-    if let Some((mode, filter)) = p.resize {
-        (reference, w, h) = resize(reference, w, h, mode, filter)?;
-    }
-    if let Some(icc) = icc.filter(|_| !(p.keep_profile && crate::color::embeds(p.kind))) {
-        reference = crate::color::to_srgb_8(&reference, w, &icc)?;
-    }
-    if p.kind == Kind::Jpeg {
+    let anim = if let Source::File(path) = src
+        && p.animation
+        && matches!(p.kind, Kind::Gif | Kind::Webp)
+    {
+        let mut out = std::io::Cursor::new(Vec::new());
+        crate::anim::convert(path, p, &mut out, &|| false)?.map(|(w, h)| (w, h, out.into_inner()))
+    } else {
+        None
+    };
+    let (mut reference, w, h, ow, oh, bytes) = if let Some((ow, oh, bytes)) = anim {
+        let (mut reference, mut w, mut h) = pic.px.into_8bit()?;
+        if let Some((mode, filter)) = p.resize {
+            (reference, w, h) = resize(reference, w, h, mode, filter)?;
+        }
+        if let Some(icc) = pic.icc.filter(|_| !(p.keep_profile && crate::color::embeds(p.kind))) {
+            reference = crate::color::to_srgb_8(&reference, w, &icc)?;
+        }
+        (reference, w, h, ow, oh, bytes)
+    } else {
+        match pic.px {
+            Decoded::Eight(px, w, h) => {
+                let (mut reference, w, h) = match p.resize {
+                    Some((mode, filter)) => resize(px, w, h, mode, filter)?,
+                    None => (px, w, h),
+                };
+                let embed = if p.keep_profile && crate::color::embeds(p.kind) {
+                    pic.icc
+                } else {
+                    if let Some(icc) = pic.icc {
+                        reference = crate::color::to_srgb_8(&reference, w, &icc)?;
+                    }
+                    None
+                };
+                let (ow, oh, bytes) = if p.kind == Kind::Ico && (w > 256 || h > 256) {
+                    let (ico, ow, oh) = resize(reference.clone(), w, h, ResizeMode::Fit(256, 256), ResizeFilter::Lanczos)?;
+                    check_buffer(ow, oh, &ico)?;
+                    let bytes = encode_exact(p, ow, oh, &ico, None)?;
+                    (ow, oh, bytes)
+                } else {
+                    check_buffer(w, h, &reference)?;
+                    let bytes = encode_exact(p, w, h, &reference, embed.as_deref())?;
+                    (w, h, bytes)
+                };
+                (reference, w, h, ow, oh, bytes)
+            }
+            Decoded::Deep(d) => {
+                let (mut reference, mut w, mut h) = (crate::deep::to_8bit(&d)?, d.w, d.h);
+                if let Some((mode, filter)) = p.resize {
+                    (reference, w, h) = resize(reference, w, h, mode, filter)?;
+                }
+                if let Some(icc) = pic.icc.as_ref().filter(|_| !(p.keep_profile && crate::color::embeds(p.kind))) {
+                    reference = crate::color::to_srgb_8(&reference, w, icc)?;
+                }
+                let (ow, oh, bytes) = encode_still_picture(Picture { px: Decoded::Deep(d), icc: pic.icc }, p, &|| false)?;
+                (reference, w, h, ow, oh, bytes)
+            }
+        }
+    };
+    if p.kind == Kind::Jpeg && (ow, oh) == (w, h) {
         let rgb = rgb_of(&reference, p.background)?;
         let mut opaque = pixel_capacity(rgb.len() / 3 * 4)?;
         for c in rgb.as_chunks::<3>().0.iter() {
@@ -2001,7 +2044,6 @@ fn estimate_unguarded(src: &Source, p: &Params) -> Result<Estimate> {
         }
         reference = opaque;
     }
-    let (ow, oh, bytes) = make_pixel_bytes(src, p)?;
     let original = match src {
         Source::File(path) => std::fs::metadata(path).ok().map(|m| m.len()),
         Source::Pixels { .. } => None,
@@ -2157,7 +2199,9 @@ impl MemoryGate {
 
 impl Drop for Hold<'_> {
     fn drop(&mut self) {
-        *self.0.used.lock().unwrap_or_else(|e| e.into_inner()) -= self.1;
+        let mut used = self.0.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.1);
+        drop(used);
         self.0.freed.notify_all();
     }
 }

@@ -189,9 +189,16 @@ impl Mp4Writer {
         unsafe {
             let buf = MFCreateMemoryBuffer(bytes as u32)?;
             let mut dst = std::ptr::null_mut();
-            buf.Lock(&mut dst, None, None)?;
-            to_nv12(bgra, iw as usize, (w as usize, h as usize), std::slice::from_raw_parts_mut(dst, bytes));
+            let mut max_len = 0u32;
+            buf.Lock(&mut dst, Some(&mut max_len), None)?;
+            let ok = !dst.is_null() && (max_len as usize) >= bytes;
+            if ok {
+                to_nv12(bgra, iw as usize, (w as usize, h as usize), std::slice::from_raw_parts_mut(dst, bytes));
+            }
             buf.Unlock()?;
+            if !ok {
+                bail!("MP4: media buffer too small");
+            }
             buf.SetCurrentLength(bytes as u32)?;
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buf)?;

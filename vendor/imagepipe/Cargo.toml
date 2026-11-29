@@ -19,45 +19,11 @@ repository = "https://github.com/pedrocr/imagepipe"
 name = "imagepipe"
 path = "src/lib.rs"
 
-[dependencies.bincode]
-version = "1"
-
-[dependencies.blake3]
-version = "1"
-
-[dependencies.image]
-version = "0.25"
-default-features = false
-
 [dependencies.lazy_static]
 version = "1"
-
-[dependencies.log]
-version = "0.4"
-
-[dependencies.multicache]
-version = "0.6.0"
-
-[dependencies.num-traits]
-version = "0.2"
 
 [dependencies.rawloader]
 version = "0.37"
 
 [dependencies.rayon]
 version = "1"
-
-[dependencies.serde]
-version = "1"
-
-[dependencies.serde_derive]
-version = "1"
-
-[dependencies.serde_yaml]
-version = "0.8"
-
-[profile.dev]
-opt-level = 3
-
-[lints.rust]
-warnings = "allow"

@@ -152,6 +152,12 @@ pub fn show(at: (i32, i32), initial: Rgb, scale: f32, dark: bool, text: Arc<Text
         return;
     };
     let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    }
     let Some((bmp, bits)) = menu::make_dib(dc, ww, wh) else {
         unsafe {
             let _ = DeleteDC(dc);
@@ -192,7 +198,7 @@ pub fn show(at: (i32, i32), initial: Rgb, scale: f32, dark: bool, text: Arc<Text
     }
 }
 
-fn dismiss_silently() {
+pub fn dismiss_silently() {
     let Some(p) = STATE.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) else {
         return;
     };
@@ -487,32 +493,43 @@ fn key(vk: u16) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_LBUTTONDOWN => {
             let (x, y) = client_xy(lparam);
             pointer(x, y, true);
+            LRESULT(0)
         }
         WM_MOUSEMOVE if wparam.0 & 1 != 0 => {
             let (x, y) = client_xy(lparam);
             pointer(x, y, false);
+            LRESULT(0)
         }
         WM_LBUTTONUP => {
             with(|p| p.drag = Drag::None);
+            LRESULT(0)
         }
         WM_CHAR => {
             if let Some(c) = char::from_u32(wparam.0 as u32) {
                 typed(c);
             }
+            LRESULT(0)
         }
-        WM_KEYDOWN => key(wparam.0 as u16),
-        WM_ACTIVATE if wparam.0 & 0xFFFF == 0 => close(true),
+        WM_KEYDOWN => {
+            key(wparam.0 as u16);
+            LRESULT(0)
+        }
+        WM_ACTIVATE if wparam.0 & 0xFFFF == 0 => {
+            close(true);
+            LRESULT(0)
+        }
         WM_CAPTURECHANGED if HWND(lparam.0 as *mut c_void) != hwnd => {
             if with(|p| p.hwnd == hwnd) == Some(true) {
                 close(true);
             }
+            LRESULT(0)
         }
-        WM_ERASEBKGND => return LRESULT(1),
-        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
-    LRESULT(0)
+        WM_ERASEBKGND => LRESULT(1),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }));
+    r.unwrap_or(LRESULT(0))
 }

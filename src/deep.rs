@@ -81,18 +81,26 @@ fn gamut_to_709(c: u8, rgb: [f32; 3]) -> [f32; 3] {
     [m[0][0] * rgb[0] + m[0][1] * rgb[1] + m[0][2] * rgb[2], m[1][0] * rgb[0] + m[1][1] * rgb[1] + m[1][2] * rgb[2], m[2][0] * rgb[0] + m[2][1] * rgb[1] + m[2][2] * rgb[2]]
 }
 
-fn to_srgb(enc: [f32; 3], cp: u8, tc: u8) -> [f32; 3] {
-    let mut lin = match tc {
-        PQ => enc.map(|e| pq_to_nits(e) / REFERENCE_WHITE),
-        HLG => {
-            let s = enc.map(hlg_to_scene);
-            let y = 0.2627 * s[0] + 0.678 * s[1] + 0.0593 * s[2];
-            let k = y.max(1e-6).powf(0.2) * PEAK_NITS / REFERENCE_WHITE;
-            s.map(|v| v * k)
-        }
-        8 => enc,
-        _ => enc.map(srgb_to_linear),
-    };
+fn eotf_lut(tc: u8) -> Vec<f32> {
+    (0..=65535u32)
+        .map(|v| {
+            let e = v as f32 / 65535.0;
+            match tc {
+                PQ => pq_to_nits(e) / REFERENCE_WHITE,
+                HLG => hlg_to_scene(e),
+                8 => e,
+                _ => srgb_to_linear(e),
+            }
+        })
+        .collect()
+}
+
+fn to_srgb_from_eotf(mut lin: [f32; 3], cp: u8, tc: u8) -> [f32; 3] {
+    if tc == HLG {
+        let y = 0.2627 * lin[0] + 0.678 * lin[1] + 0.0593 * lin[2];
+        let k = y.max(1e-6).powf(0.2) * PEAK_NITS / REFERENCE_WHITE;
+        lin = lin.map(|v| v * k);
+    }
     if matches!(tc, PQ | HLG) {
         let m = lin[0].max(lin[1]).max(lin[2]);
         if m > 1e-6 {
@@ -118,11 +126,11 @@ pub fn to_8bit(d: &Deep) -> Result<Vec<u8>> {
         });
         return Ok(out);
     }
-    let lut: Vec<f32> = (0..=65535u32).map(|v| v as f32 / 65535.0).collect();
+    let lut = eotf_lut(d.tc);
     crate::par::rows(&mut out, d.w as usize * 4, |y, row| {
         let src = &d.px[y * d.w as usize * 4..(y + 1) * d.w as usize * 4];
         for (o, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
-            let c = to_srgb([lut[s[0] as usize], lut[s[1] as usize], lut[s[2] as usize]], d.cp, d.tc);
+            let c = to_srgb_from_eotf([lut[s[0] as usize], lut[s[1] as usize], lut[s[2] as usize]], d.cp, d.tc);
             for k in 0..3 {
                 o[k] = (c[k] * 255.0 + 0.5) as u8;
             }
@@ -155,11 +163,12 @@ pub fn to_srgb16(d: &Deep) -> Result<Deep> {
         };
         return Ok(Deep { px, w: d.w, h: d.h, cp: 0, tc: 0, alpha: d.alpha, icc: None });
     }
+    let lut = eotf_lut(d.tc);
     let mut px = crate::convert::pixel_buffer(d.px.len(), 0u16)?;
     crate::par::rows(&mut px, d.w as usize * 4, |y, row| {
         let src = &d.px[y * d.w as usize * 4..(y + 1) * d.w as usize * 4];
         for (o, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
-            let c = to_srgb([s[0] as f32 / 65535.0, s[1] as f32 / 65535.0, s[2] as f32 / 65535.0], d.cp, d.tc);
+            let c = to_srgb_from_eotf([lut[s[0] as usize], lut[s[1] as usize], lut[s[2] as usize]], d.cp, d.tc);
             for k in 0..3 {
                 o[k] = (c[k] * 65535.0 + 0.5) as u16;
             }

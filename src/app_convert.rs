@@ -109,9 +109,31 @@ pub(crate) fn requests_dir() -> PathBuf {
 }
 
 pub(crate) fn queue_request(dir: &Path, body: &str) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink() || !m.is_dir()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "request directory is not a regular folder"));
+    }
     std::fs::create_dir_all(dir)?;
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "request directory is not a regular folder"));
+    }
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     convert::write_atomic(&dir.join(format!("{}-{nanos}.txt", std::process::id())), body.as_bytes())
+}
+
+pub(crate) fn reveal_in_explorer(path: &Path) {
+    let Some(raw) = path.to_str() else {
+        return;
+    };
+    let text = raw.strip_prefix(r"\\?\UNC\").map(|rest| format!(r"\\{rest}")).unwrap_or_else(|| raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string());
+    if text.is_empty() || text.chars().any(|c| c == '"' || c.is_control()) {
+        return;
+    }
+    let trimmed = text.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new(windows_dir().join("explorer.exe")).raw_arg(format!("/select,\"{trimmed}\"")).spawn();
 }
 
 fn read_request(path: &Path) -> Option<String> {
@@ -562,8 +584,7 @@ impl App {
                     })
                 });
                 if let Some(p) = first {
-                    use std::os::windows::process::CommandExt;
-                    let _ = std::process::Command::new(windows_dir().join("explorer.exe")).raw_arg(format!("/select,\"{}\"", p.display())).spawn();
+                    reveal_in_explorer(&p);
                 }
             }
             Effect::Convert => {

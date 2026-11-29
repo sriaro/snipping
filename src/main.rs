@@ -46,7 +46,7 @@ use config::{Action, Config};
 use cosmic_text::FontSystem;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use pin::{PendingPin, Pin, PinCmd};
-use settings::SettingsWindow;
+use settings::{EASE_OUT, Ease, HOVER_MS, SettingsWindow, Tween};
 use shaped::Shaper;
 use std::{
     cell::RefCell,
@@ -157,6 +157,93 @@ struct TbState {
     pix: Pixmap,
     origin: (f32, f32),
     hover: Option<usize>,
+    fx: Vec<ItemFx>,
+    pressed: Option<usize>,
+    held_in: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ItemFx {
+    hover: Tween,
+    press: Tween,
+    press_ms: f32,
+}
+
+impl ItemFx {
+    fn new() -> Self {
+        Self { hover: Tween::at(0.0), press: Tween::at(0.0), press_ms: PRESS_IN_MS }
+    }
+
+    fn levels(&self, now: Instant) -> [f32; 2] {
+        [self.hover.value(now, HOVER_MS, EASE_OUT).clamp(0.0, 1.0), self.press.value(now, self.press_ms, EASE_OUT).clamp(0.0, 1.0)]
+    }
+
+    fn moving(&self, now: Instant) -> bool {
+        !self.hover.done(now, HOVER_MS) || !self.press.done(now, self.press_ms)
+    }
+}
+
+impl TbState {
+    fn set_hover(&mut self, hover: Option<usize>, now: Instant) {
+        if hover == self.hover {
+            return;
+        }
+        for (i, to) in [(self.hover, 0.0), (hover, 1.0)] {
+            if let Some(fx) = i.and_then(|i| self.fx.get_mut(i)) {
+                fx.hover.retarget(to, now, HOVER_MS, EASE_OUT);
+            }
+        }
+        self.hover = hover;
+    }
+
+    fn set_press(&mut self, i: Option<usize>, now: Instant) {
+        if let Some(fx) = self.pressed.and_then(|p| self.fx.get_mut(p)) {
+            fx.press.retarget(0.0, now, PRESS_OUT_MS, EASE_OUT);
+            fx.press_ms = PRESS_OUT_MS;
+        }
+        if let Some(fx) = i.and_then(|i| self.fx.get_mut(i)) {
+            fx.press.retarget(1.0, now, PRESS_IN_MS, EASE_OUT);
+            fx.press_ms = PRESS_IN_MS;
+        }
+        self.pressed = i;
+        self.held_in = i.is_some();
+    }
+
+    fn follow_press(&mut self, now: Instant) -> bool {
+        let Some(p) = self.pressed else { return false };
+        let inside = self.hover == Some(p);
+        if inside == self.held_in {
+            return false;
+        }
+        self.held_in = inside;
+        if let Some(fx) = self.fx.get_mut(p) {
+            let (to, ms) = if inside { (1.0, PRESS_IN_MS) } else { (0.0, PRESS_OUT_MS) };
+            fx.press.retarget(to, now, ms, EASE_OUT);
+            fx.press_ms = ms;
+        }
+        true
+    }
+
+    fn animating(&self, now: Instant) -> bool {
+        self.fx.iter().any(|f| f.moving(now))
+    }
+}
+
+const PRESS_IN_MS: f32 = 90.0;
+const PRESS_OUT_MS: f32 = 260.0;
+const GLIDE_MS: f32 = 280.0;
+const EASE_GLIDE: Ease = Ease::Bezier(0.2, 0.0, 0.0, 1.0);
+
+struct Glide {
+    group: u8,
+    from: [f32; 4],
+    tween: Tween,
+}
+
+type GlideMarks = Option<([f32; 2], Vec<(u8, [f32; 4])>)>;
+
+fn lerp_rect(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
 fn text_size(level: u32, scale: f32) -> f32 {
@@ -164,6 +251,36 @@ fn text_size(level: u32, scale: f32) -> f32 {
 }
 
 impl Session {
+    fn active_rect(&self, g: u8) -> Option<[f32; 4]> {
+        let t = self.tb.as_ref()?;
+        let style = self.tool.map_or(Style::default(), |t| self.styles[t.index()]);
+        t.tb.items.iter().find(|(i, _)| toolbar::group(*i) == Some(g) && toolbar::is_active(*i, self.tool, &style)).map(|(_, r)| [r[0] + t.origin.0, r[1] + t.origin.1, r[2], r[3]])
+    }
+
+    fn shown_rect(&self, g: u8, now: Instant) -> Option<[f32; 4]> {
+        let to = self.active_rect(g)?;
+        Some(self.glides.iter().find(|x| x.group == g).map_or(to, |x| lerp_rect(x.from, to, x.tween.value(now, GLIDE_MS, EASE_GLIDE))))
+    }
+
+    fn pill_pos(&self) -> Option<[f32; 2]> {
+        let t = self.tb.as_ref()?;
+        Some([t.origin.0 + t.tb.pill[0], t.origin.1 + t.tb.pill[1]])
+    }
+
+    fn glide_frame(&mut self, now: Instant) -> Vec<(u8, [f32; 4])> {
+        let live: Vec<bool> = self.glides.iter().map(|x| !x.tween.done(now, GLIDE_MS) && self.active_rect(x.group).is_some()).collect();
+        let mut keep = live.into_iter();
+        self.glides.retain(|_| keep.next().unwrap_or(false));
+        let origin = self.tb.as_ref().map_or((0.0, 0.0), |t| t.origin);
+        self.glides
+            .iter()
+            .filter_map(|x| {
+                let r = self.shown_rect(x.group, now)?;
+                Some((x.group, [r[0] - origin.0, r[1] - origin.1, r[2], r[3]]))
+            })
+            .collect()
+    }
+
     fn pick(&self, p: (f32, f32), text: Option<&Text>, shaper: Option<&RefCell<Shaper>>) -> (Option<usize>, bool) {
         if self.tool == Some(Tool::Eraser) {
             return (None, false);
@@ -228,6 +345,8 @@ struct Session {
     tb: Option<TbState>,
     tool: Option<Tool>,
     styles: [Style; 9],
+    glides: Vec<Glide>,
+    picking: Option<(usize, usize, Option<[u8; 3]>)>,
     slider_drag: Option<usize>,
     slider_t: Option<f32>,
     strength_t: Option<f32>,
@@ -548,6 +667,7 @@ impl App {
 
     fn begin_recording(&mut self, area: [i32; 4]) {
         let scale = self.session.as_ref().map_or(1.0, |s| s.scale);
+        self.remember_styles();
         let shot = self.session.take();
         if let Some(w) = &self.window {
             w.set_visible(false);
@@ -937,6 +1057,8 @@ impl App {
             tb: None,
             tool: None,
             styles: initial_styles(&self.config),
+            glides: Vec::new(),
+            picking: None,
             slider_drag: None,
             slider_t: None,
             strength_t: None,
@@ -956,6 +1078,7 @@ impl App {
         if picker::is_open() {
             picker::close(false);
         }
+        self.remember_styles();
         self.session = None;
         if let Some(w) = &self.window {
             w.set_ime_allowed(false);
@@ -1033,7 +1156,57 @@ impl App {
         Some(f(layer, &cx))
     }
 
+    fn settle_toolbar(&mut self) {
+        let Some(t) = self.session.as_mut().and_then(|s| s.tb.as_mut()) else { return };
+        if t.pressed.is_none() && t.hover.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        t.set_press(None, now);
+        t.set_hover(None, now);
+        self.rerender_ui();
+    }
+
+    fn glide_marks(&self, groups: &[u8]) -> GlideMarks {
+        let s = self.session.as_ref()?;
+        let now = Instant::now();
+        Some((s.pill_pos()?, groups.iter().filter_map(|g| Some((*g, s.shown_rect(*g, now)?))).collect()))
+    }
+
+    fn start_glides(&mut self, marks: GlideMarks, same_panel: bool) {
+        let Some((pill, marks)) = marks else { return };
+        let Some(s) = self.session.as_mut() else { return };
+        if s.pill_pos() != Some(pill) {
+            s.glides.clear();
+            return;
+        }
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.5);
+        let tool_moved = !same_panel && marks.iter().any(|(g, from)| *g == 0 && s.active_rect(0).is_some_and(|to| !near(*from, to)));
+        if tool_moved {
+            s.glides.retain(|x| x.group == 0);
+        }
+        let now = Instant::now();
+        for (g, from) in marks {
+            if tool_moved && g != 0 {
+                continue;
+            }
+            let Some(to) = s.active_rect(g) else {
+                s.glides.retain(|x| x.group != g);
+                continue;
+            };
+            if near(from, to) {
+                continue;
+            }
+            let mut tween = Tween::at(0.0);
+            tween.retarget(1.0, now, GLIDE_MS, EASE_GLIDE);
+            s.glides.retain(|x| x.group != g);
+            s.glides.push(Glide { group: g, from, tween });
+        }
+        self.rerender_ui();
+    }
+
     fn sync_tool_to_selection(&mut self) {
+        let marks = self.glide_marks(&[0, 1, 2, 3]);
         let Some(s) = self.session.as_mut() else {
             return;
         };
@@ -1047,9 +1220,8 @@ impl App {
         s.strength_t = None;
         let changed = s.tool != Some(tool);
         s.tool = Some(tool);
-        if changed {
-            self.place_toolbar();
-        }
+        let same_panel = !changed || self.place_toolbar();
+        self.start_glides(marks, same_panel);
         self.rerender_ui();
     }
 
@@ -1131,6 +1303,8 @@ impl App {
         if !std::mem::take(&mut s.ui_dirty) {
             return;
         }
+        let now = Instant::now();
+        let glide = s.glide_frame(now);
         let Some(t) = s.tb.as_mut() else { return };
         let style = s.tool.map_or(Style::default(), |t| s.styles[t.index()]);
         let st = UiState {
@@ -1141,6 +1315,8 @@ impl App {
             knob: s.slider_t.filter(|t| 1 + (t * 11.0).round() as u32 == style.width),
             knob2: s.strength_t.filter(|t| 1 + (t * 11.0).round() as u32 == style.strength as u32),
             dark: s.dark,
+            glide,
+            fx: t.fx.iter().map(|f| f.levels(now)).collect(),
         };
         t.tb.draw(&mut t.pix, t.hover, &st);
         g.update_ui(t.pix.data());
@@ -1197,11 +1373,11 @@ impl App {
         self.request_redraw();
     }
 
-    fn place_toolbar(&mut self) {
+    fn place_toolbar(&mut self) -> bool {
         let (Some(s), Some(g)) = (self.session.as_mut(), self.gfx.as_mut()) else {
-            return;
+            return false;
         };
-        let Sel::Done(r) = s.sel else { return };
+        let Sel::Done(r) = s.sel else { return false };
         let (fw, fh) = (s.frame.w as f32, s.frame.h as f32);
         let (center_x, center_y) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
         let [mx0, my0, mx1, my1] = self
@@ -1216,11 +1392,22 @@ impl App {
             })
             .unwrap_or([0.0, 0.0, fw, fh]);
         let (tb, origin) = toolbar_layout(s.scale, s.tool, r, [mx0, my0, mx1, my1]);
+        let same = s.tb.as_ref().is_some_and(|o| o.origin == origin && o.tb.w == tb.w && o.tb.h == tb.h && o.tb.pill == tb.pill && o.tb.opt_pill == tb.opt_pill && o.tb.items == tb.items);
+        if same {
+            self.rerender_ui();
+            return true;
+        }
         g.set_ui(tb.w, tb.h, origin, tb.pill, tb.opt_pill);
         if let Some(pix) = Pixmap::new(tb.w, tb.h) {
-            s.tb = Some(TbState { tb, pix, origin, hover: None });
+            let old = s.tb.take();
+            let kept = |i: usize| old.as_ref().filter(|o| o.tb.items.get(i) == tb.items.get(i));
+            let fx = (0..tb.items.len()).map(|i| kept(i).and_then(|o| o.fx.get(i).copied()).unwrap_or_else(ItemFx::new)).collect();
+            let hover = old.as_ref().and_then(|o| o.hover).filter(|i| kept(*i).is_some());
+            let pressed = old.as_ref().and_then(|o| o.pressed).filter(|i| kept(*i).is_some());
+            s.tb = Some(TbState { tb, pix, origin, hover, fx, pressed, held_in: pressed.is_some() });
         }
         self.rerender_ui();
+        false
     }
 
     fn clear_selection(&mut self) {
@@ -1465,6 +1652,11 @@ impl App {
             };
             let _ = proxy.send_event(ev);
         });
+        if let Some(s) = self.session.as_mut()
+            && picker::is_open()
+        {
+            s.picking = Some((ti, prev_color, prev_custom));
+        }
     }
 
     fn on_pick_color(&mut self, tool: usize, color: usize, custom: Option<[u8; 3]>, done: bool) {
@@ -1476,6 +1668,9 @@ impl App {
         }
         s.styles[tool].color = color;
         s.styles[tool].custom = custom;
+        if done {
+            s.picking = None;
+        }
         let rgb = s.styles[tool].rgb();
         if s.tool.is_some_and(|t| t.index() == tool)
             && let Some(l) = s.layer.as_mut()
@@ -1485,21 +1680,37 @@ impl App {
         self.restyle_selected();
         self.layer_op(LayerOp::Refresh);
         self.rerender_ui();
-        if done {
-            self.remember_color(tool, color, custom);
-        }
     }
 
-    fn remember_color(&mut self, tool: usize, color: usize, custom: Option<[u8; 3]>) {
-        if !self.config.remember_colors || tool >= self.config.colors.len() {
+    fn remember_styles(&mut self) {
+        let Some(s) = self.session.as_ref() else {
+            return;
+        };
+        if !self.config.remember_colors {
             return;
         }
-        let v = config::color_string(color, custom);
-        if self.config.colors[tool] == v {
-            return;
+        let mut styles = s.styles;
+        if let Some((t, color, custom)) = s.picking
+            && let Some(st) = styles.get_mut(t)
+        {
+            st.color = color;
+            st.custom = custom;
         }
-        self.config.colors[tool] = v;
-        let _ = self.config.save();
+        let base = Style::default();
+        let (base_c, base_o) = (config::color_string(base.color, base.custom), config::options_string(&base));
+        let mut changed = false;
+        for ((st, c), o) in styles.iter().zip(&mut self.config.colors).zip(&mut self.config.options) {
+            for (slot, v, base) in [(c, config::color_string(st.color, st.custom), &base_c), (o, config::options_string(st), &base_o)] {
+                let v = if v == *base { String::new() } else { v };
+                if *slot != v {
+                    *slot = v;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.config.save();
+        }
     }
 
     fn on_item(&mut self, item: Item) {
@@ -1510,25 +1721,22 @@ impl App {
                 if t == Tool::Text {
                     self.poll_shaper(false);
                 }
+                let marks = self.glide_marks(&[0, 1, 2, 3]);
                 if let Some(s) = self.session.as_mut() {
                     s.tool = if s.tool == Some(t) { None } else { Some(t) };
                 }
-                self.place_toolbar();
+                let same_panel = self.place_toolbar();
+                self.start_glides(marks, same_panel);
             }
             Item::Swatch(i) => {
-                let mut picked = None;
                 if let Some(s) = self.session.as_mut() {
                     if let Some(t) = s.tool {
                         s.styles[t.index()].color = i;
                         s.styles[t.index()].custom = None;
-                        picked = Some(t.index());
                     }
                     if let Some(l) = s.layer.as_mut() {
                         l.set_live_color(PALETTE[i]);
                     }
-                }
-                if let Some(t) = picked {
-                    self.remember_color(t, i, None);
                 }
                 self.restyle_selected();
                 self.layer_op(LayerOp::Refresh);
@@ -1536,6 +1744,7 @@ impl App {
             }
             Item::CustomColor => self.open_color_picker(),
             Item::Fill(_) | Item::ArrowStyle(_) | Item::Dash | Item::MosaicKind(_) | Item::MosaicShape(_) | Item::Bold => {
+                let marks = toolbar::group(item).and_then(|g| self.glide_marks(&[g]));
                 if let Some(s) = self.session.as_mut()
                     && let Some(t) = s.tool
                 {
@@ -1557,8 +1766,28 @@ impl App {
                 self.restyle_selected();
                 self.layer_op(LayerOp::Refresh);
                 self.rerender_ui();
+                self.start_glides(marks, true);
             }
             Item::Slider | Item::Strength => {}
+            Item::Reset => {
+                self.finish_text();
+                self.layer_op(LayerOp::Deselect);
+                picker::dismiss_silently();
+                let marks = self.glide_marks(&[1, 2, 3]);
+                if let Some(s) = self.session.as_mut() {
+                    s.styles = [Style::default(); 9];
+                    s.picking = None;
+                    s.slider_t = None;
+                    s.strength_t = None;
+                    if let Some(l) = s.layer.as_mut() {
+                        l.set_live_color(Style::default().rgb());
+                        l.set_live_bold(false);
+                    }
+                }
+                self.layer_op(LayerOp::Refresh);
+                self.rerender_ui();
+                self.start_glides(marks, true);
+            }
             Item::Undo => {
                 self.finish_text();
                 self.layer_op(LayerOp::Undo);
@@ -1714,7 +1943,12 @@ impl App {
             self.request_redraw();
         } else {
             self.redraw_retries = 0;
-            if pulsing || self.gfx.as_ref().is_some_and(|g| g.ui_animating()) {
+            let gliding = self.session.as_mut().is_some_and(|s| {
+                let busy = !s.glides.is_empty() || s.tb.as_ref().is_some_and(|t| t.animating(now));
+                s.ui_dirty |= busy;
+                busy
+            });
+            if pulsing || gliding || self.gfx.as_ref().is_some_and(|g| g.ui_animating()) {
                 self.request_redraw();
             }
         }
@@ -1775,8 +2009,10 @@ impl App {
                 let (lx, ly) = (cursor.0 - t.origin.0, cursor.1 - t.origin.1);
                 let hover = t.tb.hit(lx, ly);
                 let over = t.tb.in_pill(lx, ly);
+                let now = Instant::now();
                 let changed = hover != t.hover;
-                t.hover = hover;
+                t.set_hover(hover, now);
+                let changed = t.follow_press(now) || changed;
                 let icon = if over {
                     CursorIcon::Default
                 } else {
@@ -1875,7 +2111,12 @@ impl App {
                 self.resize_live_text();
                 self.restyle_selected();
             }
-            Action::Item(_, item) => self.on_item(item),
+            Action::Item(i, _) => {
+                if let Some(t) = self.session.as_mut().and_then(|s| s.tb.as_mut()) {
+                    t.set_press(Some(i), Instant::now());
+                }
+                self.rerender_ui();
+            }
             Action::Swallow => {}
             Action::Edit(handle) => {
                 self.finish_text();
@@ -1923,6 +2164,23 @@ impl App {
     }
 
     fn on_release(&mut self) {
+        let cursor = self.cursor;
+        let released = self.session.as_mut().and_then(|s| s.tb.as_mut()).and_then(|t| {
+            let p = t.pressed?;
+            t.set_press(None, Instant::now());
+            let hit = t.tb.hit(cursor.0 - t.origin.0, cursor.1 - t.origin.1);
+            Some(t.tb.items.get(p).map(|x| x.0).filter(|_| hit == Some(p)))
+        });
+        if let Some(tap) = released {
+            self.rerender_ui();
+            if let Some(item) = tap {
+                self.on_item(item);
+                if item == Item::CustomColor {
+                    self.settle_toolbar();
+                }
+            }
+            return;
+        }
         if self.session.as_mut().is_some_and(|s| s.slider_drag.take().is_some()) {
             return;
         }
@@ -2462,7 +2720,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.request_redraw();
                 }
             }
+            WindowEvent::CursorLeft { .. } => self.settle_toolbar(),
             WindowEvent::Focused(false) => {
+                self.settle_toolbar();
                 if self.session.is_some() && self.pending_save.is_none() && !foreground_is_ours() {
                     self.end_capture();
                 }
@@ -2667,11 +2927,12 @@ fn beep() {
 fn initial_styles(cfg: &config::Config) -> [Style; 9] {
     let mut styles = [Style::default(); 9];
     if cfg.remember_colors {
-        for (st, v) in styles.iter_mut().zip(&cfg.colors) {
+        for ((st, v), o) in styles.iter_mut().zip(&cfg.colors).zip(&cfg.options) {
             if let Some((color, custom)) = config::parse_color(v) {
                 st.color = color;
                 st.custom = custom;
             }
+            config::apply_options(o, st);
         }
     }
     styles

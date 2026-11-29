@@ -131,6 +131,7 @@ pub enum Hit {
     ConfigDir,
     ConfigReset,
     SaveDirReset,
+    ToolsReset,
     RestoreDefaults,
 }
 
@@ -142,6 +143,7 @@ pub struct View {
     pub nested: bool,
     pub shell_menu: u8,
     pub remember_colors: bool,
+    pub tools_remembered: bool,
     pub save_dir: String,
     pub file_name: String,
     pub file_preview: String,
@@ -1035,14 +1037,12 @@ impl Opening {
             UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED},
         };
         refresh_motion();
-        let hwnd = crate::hwnd_of(&window);
-        if !animations_on() || hwnd.is_none() {
+        let Some(hwnd) = animations_on().then(|| crate::hwnd_of(&window)).flatten() else {
             paint(1.0);
             cloak(&window, false);
             window.request_redraw();
             return None;
-        }
-        let hwnd = hwnd.unwrap();
+        };
         let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         unsafe {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
@@ -1550,6 +1550,7 @@ impl SettingsWindow {
                 out.push(Hit::Quality, r(right - QUALITY_W, Self::row_top(3) + 11.0, QUALITY_W, 24.0));
                 out.push(Hit::Lossless, r(right - 34.0, Self::row_top(4) + 13.0, 34.0, 20.0));
                 out.push(Hit::RememberColors, r(right - 34.0, Self::row_top(5) + 13.0, 34.0, 20.0));
+                out.push(Hit::ToolsReset, r(right - 34.0 - 10.0 - 54.0, Self::row_top(5) + 11.0, 54.0, 24.0));
                 out.push(Hit::RestoreDefaults, r(right - 68.0, Self::row_top(6) + 11.0, 68.0, 24.0));
                 if self.choose_enabled {
                     out.push(Hit::ChooseFolder, r(right - 34.0 - 10.0 - 68.0, Self::row_top(1) + 11.0, 68.0, 24.0));
@@ -1742,7 +1743,7 @@ impl SettingsWindow {
                 ("Image format".into(), view.output_desc[0].clone()),
                 ("Compression".into(), view.output_desc[1].clone()),
                 ("Lossless".into(), view.output_desc[2].clone()),
-                ("Annotation colours".into(), if view.remember_colors { "Each tool keeps its last colour between captures" } else { "Each capture starts from the original colours" }.into()),
+                ("Annotation tools".into(), if view.remember_colors { "Tools keep their last colour and style" } else { "Captures start from default tools" }.into()),
                 restore(),
             ],
             2 => {
@@ -2154,6 +2155,13 @@ impl SettingsWindow {
                     glass_chip(pix, r, hv, false, s, pal);
                     if let Some(t) = semibold {
                         t.draw_centered(pix, "Restore", r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 11.5 * s, pal.text);
+                    }
+                }
+                Hit::ToolsReset => {
+                    let live = view.tools_remembered;
+                    glass_chip(pix, r, if live { hv } else { 0.0 }, false, s, pal);
+                    if let Some(t) = semibold {
+                        t.draw_centered(pix, "Clear", r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 11.5 * s, if live { pal.text } else { mix(pal.dim, pal.switch_off, 0.35) });
                     }
                 }
                 Hit::SaveDirReset => {
@@ -2761,9 +2769,7 @@ impl SettingsWindow {
 
         animating |= !self.pill.done(now, PILL_MS);
         animating |= self.pages.moving(now);
-        for i in 0..6 {
-            animating |= !self.knobs[i].done(now, KNOB_MS);
-        }
+        animating |= self.knobs.iter().any(|k| !k.done(now, KNOB_MS));
         self.mq_gap.set(None);
         self.mq_next = None;
         let lines = self.status_lines(text, now, &mut animating);

@@ -264,7 +264,7 @@ struct Page {
 
 impl Page {
     fn new(animation: bool) -> Self {
-        Self { files: Vec::new(), params: Params { animation, ..Params::new(Kind::Webp) }, scroll: 0.0, progress: None, status: None }
+        Self { files: Vec::new(), params: crate::convert_prefs::default_params(animation), scroll: 0.0, progress: None, status: None }
     }
 }
 
@@ -596,7 +596,7 @@ impl ConvertWindow {
             other: Page::new(true),
             files: Vec::new(),
             listed: HashSet::new(),
-            params: Params::new(Kind::Webp),
+            params: crate::convert_prefs::default_params(false),
             out_dir: None,
             template: LineEdit::new("{name}"),
             exists: IfExists::Rename,
@@ -1123,8 +1123,8 @@ impl ConvertWindow {
     }
 
     pub fn reset_defaults(&mut self) {
-        self.params = Params { animation: self.animation, ..Params::new(Kind::Webp) };
-        self.other.params = Params { animation: !self.animation, ..Params::new(Kind::Webp) };
+        self.params = crate::convert_prefs::default_params(self.animation);
+        self.other.params = crate::convert_prefs::default_params(!self.animation);
         self.out_dir = None;
         self.template = LineEdit::new("{name}");
         self.exists = IfExists::Rename;

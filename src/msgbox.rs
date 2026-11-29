@@ -971,6 +971,12 @@ fn open(n: &Notice) -> bool {
         return false;
     };
     let dc = unsafe { CreateCompatibleDC(None) };
+    if dc.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return false;
+    }
     let Some((bmp, bits)) = menu::make_dib(dc, ww, wh) else {
         unsafe {
             let _ = DeleteDC(dc);
@@ -1239,12 +1245,7 @@ fn reveal() {
     let Some(path) = with(|d| d.reveal.clone()).flatten() else {
         return;
     };
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new(crate::app_convert::windows_dir().join("explorer.exe")).raw_arg(select_arg(&path)).spawn();
-}
-
-fn select_arg(path: &str) -> String {
-    format!("/select,\"{}\"", path.trim_end_matches(['\\', '/']))
+    crate::app_convert::reveal_in_explorer(Path::new(&path));
 }
 
 fn revealable(path: &str) -> bool {

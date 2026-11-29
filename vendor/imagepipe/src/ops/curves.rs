@@ -2,34 +2,21 @@ use crate::opbasics::*;
 
 use std::cmp;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct OpBaseCurve {
   pub exposure: f32,
   pub points: Vec<(f32, f32)>,
 }
 
 impl OpBaseCurve {
-  pub fn new(img: &ImageSource) -> OpBaseCurve {
-    match img {
-      ImageSource::Raw(_) => {
-        OpBaseCurve{
-          exposure: 0.0,
-          points: vec![(0.50, 0.60)],
-        }
-      },
-      ImageSource::Other(_) => {
-        OpBaseCurve{
-          exposure: 0.0,
-          points: vec![],
-        }
-      }
+  pub fn new(_img: &RawImage) -> OpBaseCurve {
+    OpBaseCurve{
+      exposure: 0.0,
+      points: vec![(0.50, 0.60)],
     }
   }
-}
 
-impl<'a> ImageOp<'a> for OpBaseCurve {
-  fn name(&self) -> &str {"basecurve"}
-  fn run(&self, _pipeline: &PipelineGlobals, buf: Arc<OpBuffer>) -> Arc<OpBuffer> {
+  pub fn run(&self, mut buf: OpBuffer) -> OpBuffer {
     if self.points.len() == 0 && self.exposure.abs() < 0.001 {
       return buf
     }
@@ -40,20 +27,14 @@ impl<'a> ImageOp<'a> for OpBaseCurve {
     }
     let func = SplineFunc::new(&final_points);
 
-    Arc::new(buf.mutate_lines_copying(&(|line: &mut [f32], _| {
+    buf.mutate_lines(&(|line: &mut [f32], _| {
       for pix in line.chunks_exact_mut(3) {
         pix[0] = func.interpolate(pix[0]);
       }
-    })))
+    }));
+    buf
   }
 }
-
-impl OpBaseCurve {
-  pub fn get_spline(&self) -> SplineFunc {
-    SplineFunc::new(&self.points)
-  }
-}
-
 
 pub struct SplineFunc {
   points: Vec<(f32,f32)>,

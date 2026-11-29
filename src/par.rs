@@ -254,31 +254,51 @@ pub fn blur_rgba(data: &mut [u8], w: usize, h: usize, radius: usize) {
     }
     let mut tmp = vec![0u8; data.len()];
     for _ in 0..3 {
-        box_h(data, &mut tmp, w, h, radius);
-        box_h(&tmp, data, h, w, radius);
+        box_h(data, &mut tmp, w, radius);
+        box_v(&tmp, data, w, h, radius);
     }
 }
 
-fn box_h(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let blurred: Vec<Vec<u8>> = ranges(h, 16, |range| {
-        let mut out = Vec::with_capacity(range.len() * w * 4);
-        let mut row_buf = vec![0u8; w * 4];
-        for y in range {
-            blur_row(&src[y * w * 4..(y + 1) * w * 4], &mut row_buf, r);
-            out.extend_from_slice(&row_buf);
-        }
-        out
+fn box_h(src: &[u8], dst: &mut [u8], w: usize, r: usize) {
+    let row_bytes = w * 4;
+    rows(dst, row_bytes, |y, row| {
+        blur_row(&src[y * row_bytes..(y + 1) * row_bytes], row, r);
     });
-    let mut y = 0;
-    for block in &blurred {
-        for row in block.chunks_exact(w * 4) {
-            for x in 0..w {
-                let d = (x * h + y) * 4;
-                dst[d..d + 4].copy_from_slice(&row[x * 4..x * 4 + 4]);
+}
+
+fn box_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let row_bytes = w * 4;
+    let win = (2 * r + 1) as u32;
+    let half = win / 2;
+    let band_rows = if dst.len() < MIN_PARALLEL_BYTES || workers() <= 1 { h } else { h.div_ceil(workers() * 2).max(r.saturating_mul(2).max(32)) };
+    bands(dst, band_rows * row_bytes, |band_idx, chunk| {
+        let y0 = band_idx * band_rows;
+        let count = chunk.len() / row_bytes;
+        let mut sum = vec![0u32; row_bytes];
+        let row_slice = |y: isize| -> &[u8] {
+            let y = y.clamp(0, h as isize - 1) as usize;
+            &src[y * row_bytes..(y + 1) * row_bytes]
+        };
+        for dy in -(r as isize)..=(r as isize) {
+            for (s, &v) in sum.iter_mut().zip(row_slice(y0 as isize + dy)) {
+                *s += v as u32;
             }
-            y += 1;
         }
-    }
+        for i in 0..count {
+            let y = (y0 + i) as isize;
+            let out = &mut chunk[i * row_bytes..(i + 1) * row_bytes];
+            for (o, &s) in out.iter_mut().zip(&sum) {
+                *o = ((s + half) / win) as u8;
+            }
+            if i + 1 < count {
+                let add = row_slice(y + r as isize + 1);
+                let sub = row_slice(y - r as isize);
+                for ((s, &a), &b) in sum.iter_mut().zip(add).zip(sub) {
+                    *s = *s + a as u32 - b as u32;
+                }
+            }
+        }
+    });
 }
 
 fn blur_row(src: &[u8], dst: &mut [u8], r: usize) {

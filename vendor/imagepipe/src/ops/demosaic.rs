@@ -1,59 +1,24 @@
 use crate::opbasics::*;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct OpDemosaic {
   pub cfa: String,
 }
 
 impl OpDemosaic {
-  pub fn new(img: &ImageSource) -> OpDemosaic {
-    match img {
-      ImageSource::Raw(img) => {
-        OpDemosaic{
-          cfa: img.cropped_cfa().to_string(),
-        }
-      },
-      ImageSource::Other(_) => {
-        OpDemosaic{
-          cfa: "".to_string(),
-        }
-      }
+  pub fn new(img: &RawImage) -> OpDemosaic {
+    OpDemosaic{
+      cfa: img.cropped_cfa().to_string(),
     }
   }
-}
 
-impl<'a> ImageOp<'a> for OpDemosaic {
-  fn name(&self) -> &str {"demosaic"}
-  fn run(&self, pipeline: &PipelineGlobals, buf: Arc<OpBuffer>) -> Arc<OpBuffer> {
-    let nwidth = pipeline.settings.demosaic_width;
-    let nheight = pipeline.settings.demosaic_height;
-    let scale = crate::scaling::calculate_scale(buf.width, buf.height, nwidth, nheight);
-
-    let cfa = CFA::new(&self.cfa);
-    let minscale = match cfa.width {
-      2  => 2.0,
-      6  => 3.0,
-      8  => 2.0,
-      12 => 12.0,
-      _  => 2.0,
-    };
-
-    if scale <= 1.0 && buf.colors == 4 {
+  pub fn run(&self, buf: OpBuffer) -> OpBuffer {
+    if buf.colors == 4 {
       buf
-    } else if buf.colors == 4 {
-      Arc::new(crate::scaling::scale_down_opbuf(&buf, nwidth, nheight))
-    } else if scale >= minscale {
-      Arc::new(crate::scaling::scaled_demosaic(cfa, &buf, nwidth, nheight))
     } else {
-      let fullsize = full(cfa, &buf);
-      if scale > 1.0 {
-        Arc::new(crate::scaling::scale_down_opbuf(&fullsize, nwidth, nheight))
-      } else {
-        Arc::new(fullsize)
-      }
+      full(CFA::new(&self.cfa), &buf)
     }
   }
-
 }
 
 pub fn full(cfa: CFA, buf: &OpBuffer) -> OpBuffer {

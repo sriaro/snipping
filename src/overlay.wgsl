@@ -164,9 +164,11 @@ fn fs(in: VO) -> @location(0) vec4<f32> {
             col = mix(col, glass_color(px), cover);
         }
     }
+    var ghost_shape2 = 0.0;
     if (u.ghost_glass2.z > 0.0 && g_on) {
         let gd2 = box_dist(gp, u.ghost_glass2.xy, u.ghost_glass2.xy + u.ghost_glass2.zw, u.ghost_r.y);
-        let cover2 = clamp(0.5 - gd2, 0.0, 1.0) * u.ghost_fx.x;
+        ghost_shape2 = clamp(0.5 - gd2, 0.0, 1.0);
+        let cover2 = ghost_shape2 * u.ghost_fx.x;
         if (cover2 > 0.0) {
             col = mix(col, glass_color(px), cover2);
         }
@@ -182,7 +184,8 @@ fn fs(in: VO) -> @location(0) vec4<f32> {
 
     if (u.glass2.z > 0.0 && on_panel) {
         let gd2 = box_dist(pm + slide, u.glass2.xy, u.glass2.xy + u.glass2.zw, u.glass_extra.z);
-        let cover2 = clamp(0.5 - gd2, 0.0, 1.0) * u.fx.x * u.fx2.x;
+        let lift = select(u.fx2.x, max(u.fx2.x, ghost_shape2), u.fx2.z > 0.5);
+        let cover2 = clamp(0.5 - gd2, 0.0, 1.0) * u.fx.x * lift;
         if (cover2 > 0.0) {
             col = mix(col, glass_color(px), cover2);
         }

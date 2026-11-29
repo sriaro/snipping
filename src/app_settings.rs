@@ -260,6 +260,7 @@ impl App {
             nested: self.config.nested_capture,
             shell_menu: self.config.shell_menu,
             remember_colors: self.config.remember_colors,
+            tools_remembered: self.config.colors.iter().chain(&self.config.options).any(|v| !v.is_empty()),
             save_dir: self.config.save_dir.display().to_string(),
             file_name: template,
             file_preview: preview,
@@ -573,6 +574,7 @@ impl App {
                 self.config.remember_colors = !self.config.remember_colors;
                 if !self.config.remember_colors {
                     self.config.colors = std::array::from_fn(|_| String::new());
+                    self.config.options = std::array::from_fn(|_| String::new());
                 }
                 if self.save_config() {
                     self.settings_clear_message();
@@ -637,6 +639,7 @@ impl App {
                         self.config.file_name = d.file_name;
                         self.config.remember_colors = d.remember_colors;
                         self.config.colors = d.colors;
+                        self.config.options = d.options;
                         self.config.format = d.format;
                         self.config.compression = d.compression;
                         self.config.quality = d.quality;
@@ -661,6 +664,15 @@ impl App {
                     self.settings_message(&clash.join(". "), true);
                 } else if saved {
                     self.settings_message("This page is back to its defaults", false);
+                }
+            }
+            Some(Hit::ToolsReset) => {
+                if self.config.colors.iter().chain(&self.config.options).any(|v| !v.is_empty()) {
+                    self.config.colors = std::array::from_fn(|_| String::new());
+                    self.config.options = std::array::from_fn(|_| String::new());
+                    if self.save_config() {
+                        self.settings_message("Tools are back to their default colours and styles", false);
+                    }
                 }
             }
             Some(Hit::SaveDirReset) => {

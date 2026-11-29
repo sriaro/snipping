@@ -21,6 +21,7 @@ pub enum Item {
     MosaicShape(u8),
     Bold,
     CustomColor,
+    Reset,
 }
 
 pub struct UiState {
@@ -31,6 +32,34 @@ pub struct UiState {
     pub knob: Option<f32>,
     pub knob2: Option<f32>,
     pub dark: bool,
+    pub glide: Vec<(u8, [f32; 4])>,
+    pub fx: Vec<[f32; 2]>,
+}
+
+pub fn group(item: Item) -> Option<u8> {
+    match item {
+        Item::Tool(_) => Some(0),
+        Item::Fill(_) | Item::MosaicShape(_) => Some(1),
+        Item::ArrowStyle(_) => Some(2),
+        Item::MosaicKind(_) => Some(3),
+        _ => None,
+    }
+}
+
+pub fn is_active(item: Item, tool: Option<Tool>, style: &Style) -> bool {
+    match item {
+        Item::Tool(t) => tool == Some(t),
+        Item::Fill(v) | Item::MosaicShape(v) => style.fill == v,
+        Item::ArrowStyle(v) => style.arrow == v,
+        Item::MosaicKind(v) => style.mosaic == v,
+        _ => false,
+    }
+}
+
+fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let w = ((a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0])).max(0.0);
+    let h = ((a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1])).max(0.0);
+    (w * h / (b[2] * b[3]).max(1.0)).clamp(0.0, 1.0)
 }
 
 pub struct Toolbar {
@@ -42,6 +71,7 @@ pub struct Toolbar {
     pub pill: [f32; 4],
     pub opt_pill: Option<[f32; 4]>,
     scale: f32,
+    backdrop: std::cell::RefCell<Option<(bool, Pixmap)>>,
 }
 
 const TEXT: [u8; 3] = [239, 243, 250];
@@ -183,17 +213,22 @@ impl Toolbar {
             if !matches!(t, Tool::Mosaic | Tool::Eraser) {
                 px += sep / 2.0;
                 seps.push((px, [0.0; 4]));
-                px += sep / 2.0;
-                let (sw, sg) = (15.0 * sc, 3.0 * sc);
+                px += sep / 2.0 + 4.0 * sc;
+                let (sw, gx, gy) = (14.0 * sc, 5.0 * sc, 4.0 * sc);
+                let top = cy - (2.0 * sw + gy) / 2.0;
                 for (i, _) in PALETTE.iter().enumerate() {
                     let (col, row) = ((i % 8) as f32, (i / 8) as f32);
-                    let sx = px + col * (sw + sg);
-                    let sy = cy - (2.0 * sw + sg) / 2.0 + row * (sw + sg);
-                    items.push((Item::Swatch(i), [sx, sy, sw, sw]));
+                    items.push((Item::Swatch(i), [px + col * (sw + gx), top + row * (sw + gy), sw, sw]));
                 }
-                items.push((Item::CustomColor, [px + 8.0 * (sw + sg), cy - (2.0 * sw + sg) / 2.0, sw, 2.0 * sw + sg]));
-                px += 9.0 * (sw + sg) - sg;
+                let custom_x = px + 8.0 * (sw + gx) + 2.0 * sc;
+                items.push((Item::CustomColor, [custom_x, top, sw, 2.0 * sw + gy]));
+                px = custom_x + sw + 4.0 * sc;
             }
+            px += sep / 2.0;
+            seps.push((px, [0.0; 4]));
+            px += sep / 2.0;
+            items.push((Item::Reset, [px, cy - obtn / 2.0, obtn, obtn]));
+            px += obtn;
             let panel_w = px + end_pad - m;
             let op = [m, panel_y, panel_w, panel_h];
             for sp in &mut seps[opt_seps_from..] {
@@ -206,7 +241,7 @@ impl Toolbar {
             Some(_) => main_h + panel_gap + panel_h,
             None => main_h,
         };
-        Self { items, seps, w: (total_w + 2.0 * m).ceil() as u32, h: (total_h + 2.0 * m).ceil() as u32, margin: m, pill, opt_pill, scale }
+        Self { items, seps, w: (total_w + 2.0 * m).ceil() as u32, h: (total_h + 2.0 * m).ceil() as u32, margin: m, pill, opt_pill, scale, backdrop: std::cell::RefCell::new(None) }
     }
 
     pub fn slider_level(&self, index: usize, x: f32) -> u32 {
@@ -269,27 +304,41 @@ impl Toolbar {
         Some(())
     }
 
+    fn paint_backdrop(&self, pix: &mut Pixmap, dark: bool, line: [u8; 3]) -> Option<()> {
+        let sc = self.scale;
+        self.draw_pill(pix, self.pill, dark)?;
+        if let Some(op) = self.opt_pill {
+            let _ = self.draw_pill(pix, op, dark);
+        }
+        for (sx, pill) in &self.seps {
+            let (py, ph) = (pill[1], pill[3]);
+            if let Some(p) = poly(&[(*sx, py + 14.0 * sc), (*sx, py + ph - 14.0 * sc)]) {
+                pix.stroke_path(&p, &paint(line, (36.0 * if dark { 1.0 } else { 1.3 }) as u8), &Stroke { width: 1.0, ..Default::default() }, Transform::identity(), None);
+            }
+        }
+        Some(())
+    }
+
     pub fn draw(&self, pix: &mut Pixmap, hover: Option<usize>, st: &UiState) {
         let sc = self.scale;
         let id = Transform::identity();
-        pix.fill(tiny_skia::Color::TRANSPARENT);
         let (ink, ink_dim, line): ([u8; 3], [u8; 3], [u8; 3]) = if st.dark {
             (TEXT, TEXT_DIM, [255, 255, 255])
         } else {
             ([20, 30, 52], [112, 124, 148], [20, 32, 64])
         };
         let thin = if st.dark { 1.0 } else { 0.75 };
-        if self.draw_pill(pix, self.pill, st.dark).is_none() {
-            return;
-        }
-        if let Some(op) = self.opt_pill {
-            let _ = self.draw_pill(pix, op, st.dark);
-        }
-        for (sx, pill) in &self.seps {
-            let (py, ph) = (pill[1], pill[3]);
-            if let Some(p) = poly(&[(*sx, py + 14.0 * sc), (*sx, py + ph - 14.0 * sc)]) {
-                pix.stroke_path(&p, &paint(line, (36.0 * if st.dark { 1.0 } else { 1.3 }) as u8), &Stroke { width: 1.0, ..Default::default() }, id, None);
+        let fresh = !matches!(&*self.backdrop.borrow(), Some((d, b)) if *d == st.dark && b.width() == pix.width() && b.height() == pix.height());
+        if fresh {
+            let Some(mut b) = Pixmap::new(pix.width(), pix.height()) else { return };
+            if self.paint_backdrop(&mut b, st.dark, line).is_none() {
+                return;
             }
+            *self.backdrop.borrow_mut() = Some((st.dark, b));
+        }
+        match &*self.backdrop.borrow() {
+            Some((_, b)) => pix.data_mut().copy_from_slice(b.data()),
+            None => return,
         }
 
         let acc = crate::theme::accent(st.dark);
@@ -307,36 +356,36 @@ impl Toolbar {
             fill
         };
 
+        let mut glided = 0u8;
         for (i, (item, r)) in self.items.iter().enumerate() {
             let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
             let hovered = hover == Some(i);
+            let [hover_lv, press] = st.fx.get(i).copied().unwrap_or([if hovered { 1.0 } else { 0.0 }, 0.0]);
             let ignored = match (item, st.tool) {
                 (Item::Slider, Some(t)) => !st.style.uses_size(t),
                 (Item::Dash, Some(t)) => !st.style.uses_dash(t),
                 _ => false,
             };
+            let glide = group(*item).and_then(|g| st.glide.iter().find(|(h, _)| *h == g).map(|(_, r)| (g, *r)));
             let active = match item {
-                Item::Tool(t) => st.tool == Some(*t),
-                Item::Fill(v) => st.style.fill == *v,
-                Item::ArrowStyle(v) => st.style.arrow == *v,
-                Item::MosaicKind(v) => st.style.mosaic == *v,
-                Item::MosaicShape(v) => st.style.fill == *v,
                 Item::Dash => st.style.dash != 0 && !ignored,
                 Item::Bold => st.style.bold != 0,
-                _ => false,
+                _ => is_active(*item, st.tool, &st.style),
             };
             let disabled = (*item == Item::Undo && !st.can_undo) || (*item == Item::Redo && !st.can_redo) || ignored;
 
             match item {
                 Item::Swatch(ci) => {
+                    let r = &shrink(*r, press);
                     if let Some(p) = rrect(r[0], r[1], r[2], r[3], 4.0 * sc) {
                         pix.fill_path(&p, &paint(PALETTE[*ci], 255), FillRule::Winding, id, None);
                         pix.stroke_path(&p, &paint(line, (70.0 * thin) as u8), &Stroke { width: 1.0, ..Default::default() }, id, None);
-                        swatch_ring(pix, r, sc, st.style.color == *ci && st.style.custom.is_none(), hovered, st.dark, line);
+                        swatch_ring(pix, r, sc, st.style.color == *ci && st.style.custom.is_none(), hover_lv, st.dark, line);
                     }
                     continue;
                 }
                 Item::CustomColor => {
+                    let r = &shrink(*r, press);
                     if let Some(p) = rrect(r[0], r[1], r[2], r[3], 4.0 * sc) {
                         match st.style.custom {
                             Some(c) => pix.fill_path(&p, &paint(c, 255), FillRule::Winding, id, None),
@@ -359,7 +408,7 @@ impl Toolbar {
                             }
                         }
                         pix.stroke_path(&p, &paint(line, (70.0 * thin) as u8), &Stroke { width: 1.0, ..Default::default() }, id, None);
-                        swatch_ring(pix, r, sc, st.style.custom.is_some(), hovered, st.dark, line);
+                        swatch_ring(pix, r, sc, st.style.custom.is_some(), hover_lv, st.dark, line);
                     }
                     continue;
                 }
@@ -368,17 +417,21 @@ impl Toolbar {
                     let strength = *item == Item::Strength;
                     let level = if strength { st.style.strength as u32 } else { st.style.width }.clamp(1, 12) as f32;
                     if strength {
-                        let cell = (1.6 + level * 0.3) * sc;
-                        let (gx, gy) = (r[0] + 14.0 * sc - cell, cy - cell);
-                        for (dx, dy, a) in [(0.0, 0.0, 255u8), (1.0, 1.0, 255), (1.0, 0.0, 90), (0.0, 1.0, 90)] {
-                            if let Some(rc) = tiny_skia::Rect::from_xywh(gx + dx * cell, gy + dy * cell, cell, cell) {
-                                pix.fill_rect(rc, &paint(ink, a), id, None);
+                        let n = 6 - ((level - 1.0) * 4.0 / 11.0).round() as usize;
+                        let side = 12.0 * sc;
+                        let cell = side / n as f32;
+                        let (gx, gy) = (r[0] + 14.0 * sc - side / 2.0, cy - side / 2.0);
+                        for j in 0..n {
+                            for i in 0..n {
+                                if let Some(rc) = tiny_skia::Rect::from_xywh(gx + i as f32 * cell, gy + j as f32 * cell, cell, cell) {
+                                    pix.fill_rect(rc, &paint(ink, if (i + j) % 2 == 0 { 230 } else { 80 }), id, None);
+                                }
                             }
                         }
                     } else {
                         let dot_r = (1.5 + level * 0.55) * sc;
                         if let Some(p) = PathBuilder::from_circle(r[0] + 14.0 * sc, cy, dot_r) {
-                            let c = st.style.rgb();
+                            let c = if matches!(st.tool, Some(Tool::Mosaic | Tool::Eraser)) { ink } else { st.style.rgb() };
                             pix.fill_path(&p, &paint(c, fade(255)), FillRule::Winding, id, None);
                             pix.stroke_path(&p, &paint(line, fade((70.0 * thin) as u8)), &Stroke { width: 1.0, ..Default::default() }, id, None);
                         }
@@ -402,35 +455,56 @@ impl Toolbar {
                 _ => {}
             }
 
-            if active {
-                if let Some(p) = rrect(r[0], r[1], r[2], r[3], 11.0 * sc) {
-                    pix.fill_path(&p, &accent(*r), FillRule::Winding, id, None);
+            let lit = match glide {
+                Some((g, gr)) => {
+                    if glided & (1 << g) == 0 {
+                        glided |= 1 << g;
+                        if let Some(p) = rrect(gr[0], gr[1], gr[2], gr[3], 11.0 * sc) {
+                            pix.fill_path(&p, &accent(gr), FillRule::Winding, id, None);
+                        }
+                    }
+                    overlap(gr, *r)
                 }
-            } else if hovered
-                && !disabled
+                None if active => {
+                    if let Some(p) = rrect(r[0], r[1], r[2], r[3], 11.0 * sc) {
+                        pix.fill_path(&p, &accent(*r), FillRule::Winding, id, None);
+                    }
+                    1.0
+                }
+                None => 0.0,
+            };
+            let shade = if disabled { 0.0 } else { (hover_lv * (if st.dark { 30.0 } else { 24.0 }) + press * 22.0) * (1.0 - lit) + press * lit * 18.0 };
+            if shade >= 1.0
                 && let Some(p) = rrect(r[0], r[1], r[2], r[3], 11.0 * sc)
             {
-                pix.fill_path(&p, &paint(line, if st.dark { 30 } else { 24 }), FillRule::Winding, id, None);
+                let tint = if lit > 0.5 { [0, 0, 0] } else { line };
+                pix.fill_path(&p, &paint(tint, shade.min(255.0) as u8), FillRule::Winding, id, None);
             }
             let (col, alpha) = match item {
-                _ if active => ([255, 255, 255], 255),
                 _ if disabled => (ink_dim, 110),
                 Item::Confirm => (crate::theme::success(st.dark), 255),
                 _ => (ink, 240),
             };
-            icon(pix, *item, cx, cy, sc, col, alpha);
+            let mixc = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * lit).round() as u8;
+            let (col, alpha) = if lit > 0.0 { ([mixc(col[0], 255), mixc(col[1], 255), mixc(col[2], 255)], mixc(alpha, 255)) } else { (col, alpha) };
+            icon(pix, *item, cx, cy, sc * (1.0 - 0.12 * press), col, alpha);
         }
     }
 }
 
-fn swatch_ring(pix: &mut Pixmap, r: &[f32; 4], sc: f32, chosen: bool, hovered: bool, dark: bool, line: [u8; 3]) {
+fn shrink(r: [f32; 4], press: f32) -> [f32; 4] {
+    let k = 0.12 * press;
+    [r[0] + r[2] * k / 2.0, r[1] + r[3] * k / 2.0, r[2] * (1.0 - k), r[3] * (1.0 - k)]
+}
+
+fn swatch_ring(pix: &mut Pixmap, r: &[f32; 4], sc: f32, chosen: bool, hover: f32, dark: bool, line: [u8; 3]) {
     let id = Transform::identity();
     if chosen {
         if let Some(ring) = rrect(r[0] - 2.0 * sc, r[1] - 2.0 * sc, r[2] + 4.0 * sc, r[3] + 4.0 * sc, 6.0 * sc) {
             pix.stroke_path(&ring, &paint(if dark { [255, 255, 255] } else { [20, 32, 64] }, 240), &Stroke { width: 1.6 * sc, ..Default::default() }, id, None);
         }
-    } else if hovered && let Some(ring) = rrect(r[0] - 1.5 * sc, r[1] - 1.5 * sc, r[2] + 3.0 * sc, r[3] + 3.0 * sc, 5.5 * sc) {
-        pix.stroke_path(&ring, &paint(line, 110), &Stroke { width: 1.2 * sc, ..Default::default() }, id, None);
+    } else if hover > 0.01 && let Some(ring) = rrect(r[0] - 1.5 * sc, r[1] - 1.5 * sc, r[2] + 3.0 * sc, r[3] + 3.0 * sc, 5.5 * sc) {
+        pix.stroke_path(&ring, &paint(line, (110.0 * hover) as u8), &Stroke { width: 1.2 * sc, ..Default::default() }, id, None);
     }
 }
 
@@ -454,12 +528,12 @@ fn icon(pix: &mut Pixmap, item: Item, cx: f32, cy: f32, k: f32, col: [u8; 3], al
             line(pix, &[(cx + 0.6 * k, cy - 6.6 * k), (cx + 6.6 * k, cy - 6.6 * k), (cx + 6.6 * k, cy - 0.6 * k)]);
         }
         Item::Tool(Tool::Pen) => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - 8.0 * k, cy + 4.0 * k);
-            pb.cubic_to(cx - 5.0 * k, cy - 11.0 * k, cx + 1.0 * k, cy + 11.0 * k, cx + 8.0 * k, cy - 4.0 * k);
-            if let Some(path) = pb.finish() {
-                pix.stroke_path(&path, &p, &st, id, None);
-            }
+            let g = |x: f32, y: f32| (cx + (x - 12.0) * k * 0.72, cy + (y - 12.0) * k * 0.72);
+            let mut pts: Vec<(f32, f32)> = (0..=12).map(|i| (45.0 - i as f32 * 15.0_f32).to_radians()).map(|a| g(19.18 + 2.82 * a.cos(), 4.82 + 2.82 * a.sin())).collect();
+            pts.extend([g(3.7, 16.3), g(2.3, 21.7), g(7.7, 20.3)]);
+            pts.push(pts[0]);
+            line(pix, &pts);
+            line(pix, &[g(15.0, 5.0), g(19.0, 9.0)]);
         }
         Item::Tool(Tool::Ellipse) => {
             if let Some(path) =
@@ -634,25 +708,35 @@ fn icon(pix: &mut Pixmap, item: Item, cx: f32, cy: f32, k: f32, col: [u8; 3], al
         }
         Item::MosaicShape(v) => {
             if v == 0 {
-                if let Some(path) = poly(&[(cx - 7.0 * k, cy + 5.0 * k), (cx + 3.0 * k, cy - 3.0 * k)]) {
-                    let fat = Stroke { width: 5.0 * k, line_cap: LineCap::Round, ..Default::default() };
+                if let Some(path) = poly(&[(cx - 4.4 * k, cy + 4.4 * k), (cx + 4.4 * k, cy - 4.4 * k)]) {
+                    let fat = Stroke { width: 4.6 * k, line_cap: LineCap::Round, ..Default::default() };
                     pix.stroke_path(&path, &paint(col, alpha), &fat, id, None);
                 }
-            } else if let Some(path) = rrect(cx - 6.5 * k, cy - 5.0 * k, 13.0 * k, 10.0 * k, 1.5 * k) {
-                let dashed = Stroke { width: 1.7 * k, line_cap: LineCap::Butt, dash: StrokeDash::new(vec![3.0 * k, 2.2 * k], 0.0), ..Default::default() };
-                pix.stroke_path(&path, &p, &dashed, id, None);
+            } else {
+                let (hw, hh, c, m, v) = (6.5 * k, 5.5 * k, 3.0 * k, 1.5 * k, 0.75 * k);
+                let flat = Stroke { width: 1.7 * k, line_cap: LineCap::Butt, line_join: LineJoin::Miter, ..Default::default() };
+                for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                    if let Some(path) = poly(&[(cx + sx * hw, cy + sy * (hh - c)), (cx + sx * hw, cy + sy * hh), (cx + sx * (hw - c), cy + sy * hh)]) {
+                        pix.stroke_path(&path, &p, &flat, id, None);
+                    }
+                }
+                for seg in [[(cx - m, cy - hh), (cx + m, cy - hh)], [(cx - m, cy + hh), (cx + m, cy + hh)], [(cx - hw, cy - v), (cx - hw, cy + v)], [(cx + hw, cy - v), (cx + hw, cy + v)]] {
+                    if let Some(path) = poly(&seg) {
+                        pix.stroke_path(&path, &p, &flat, id, None);
+                    }
+                }
             }
         }
         Item::MosaicKind(v) => {
             if v == 0 {
-                let s = 4.0 * k;
+                let s = 5.6 * k;
                 for (dx, dy, a) in [(0.0, 0.0, alpha), (1.0, 1.0, alpha), (1.0, 0.0, alpha / 3), (0.0, 1.0, alpha / 3)] {
                     if let Some(r) = tiny_skia::Rect::from_xywh(cx - s - 0.5 * k + dx * (s + k), cy - s - 0.5 * k + dy * (s + k), s, s) {
                         pix.fill_rect(r, &paint(col, a), id, None);
                     }
                 }
             } else {
-                for (r, a) in [(7.5, alpha / 7), (6.0, alpha / 6), (4.5, alpha / 4), (3.0, alpha / 3)] {
+                for (r, a) in [(7.0, alpha / 6), (5.6, alpha / 5), (4.2, alpha / 4), (2.8, alpha / 3)] {
                     if let Some(path) = PathBuilder::from_circle(cx, cy, r * k) {
                         pix.fill_path(&path, &paint(col, a), FillRule::Winding, id, None);
                     }
@@ -670,6 +754,13 @@ fn icon(pix: &mut Pixmap, item: Item, cx: f32, cy: f32, k: f32, col: [u8; 3], al
         }
         Item::Confirm => {
             line(pix, &[(cx - 8.0 * k, cy + 0.5 * k), (cx - 3.0 * k, cy + 5.5 * k), (cx + 8.0 * k, cy - 5.5 * k)]);
+        }
+        Item::Reset => {
+            let g = |x: f32, y: f32| (cx + (x - 12.0) * k * 0.7, cy + (y - 12.0) * k * 0.7);
+            let mut arc: Vec<(f32, f32)> = (0..=42).map(|i| (180.0 - i as f32 * 7.5_f32).to_radians()).map(|a| g(12.0 + 9.0 * a.cos(), 12.0 + 9.0 * a.sin())).collect();
+            arc.push(g(3.0, 8.0));
+            line(pix, &arc);
+            line(pix, &[g(3.0, 3.0), g(3.0, 8.0), g(8.0, 8.0)]);
         }
     }
 }

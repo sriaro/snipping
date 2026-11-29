@@ -41,6 +41,7 @@ const UI_IN_MS: f32 = 190.0;
 const UI_OUT_MS: f32 = 140.0;
 const UI_RISE: f32 = 7.0;
 const UI_SLIDE: f32 = 12.0;
+const SWAP_MS: f32 = 180.0;
 
 struct UiFade {
     level: Tween,
@@ -66,6 +67,12 @@ impl UiFade {
     fn coming_from(level: f32, now: Instant) -> Self {
         let mut f = Self { level: Tween::at(level), ms: UI_IN_MS, leaving: false };
         f.level.retarget(1.0, now, f.ms, EASE_OUT);
+        f
+    }
+
+    fn swap(level: f32, to: f32, now: Instant) -> Self {
+        let mut f = Self { level: Tween::at(level), ms: SWAP_MS, leaving: to == 0.0 };
+        f.level.retarget(to, now, SWAP_MS, EASE_OUT);
         f
     }
 
@@ -132,6 +139,7 @@ struct Ghost {
     whole: bool,
     split: f32,
     side: f32,
+    slide: f32,
 }
 
 #[derive(Default)]
@@ -158,17 +166,20 @@ struct ToolbarFx {
     drawn: f32,
     panel: UiFade,
     panel_drawn: f32,
+    panel_slide: f32,
+    swap: bool,
     ghost: Option<Ghost>,
     ghost_drawn: f32,
 }
 
 impl ToolbarFx {
     fn new() -> Self {
-        Self { origin: None, pill: [0.0; 4], pill2: [0.0; 4], fade: UiFade::new(), drawn: 0.0, panel: UiFade::full(), panel_drawn: 1.0, ghost: None, ghost_drawn: 0.0 }
+        Self { origin: None, pill: [0.0; 4], pill2: [0.0; 4], fade: UiFade::new(), drawn: 0.0, panel: UiFade::full(), panel_drawn: 1.0, panel_slide: UI_SLIDE, swap: false, ghost: None, ghost_drawn: 0.0 }
     }
 
     fn place(&mut self, origin: [f32; 2], pill: [f32; 4], pill2: [f32; 4], drawn: bool, now: Instant) -> bool {
         let mut keep = false;
+        self.swap = false;
         match self.origin {
             Some(old) if !self.fade.leaving => {
                 let screen = |o: [f32; 2], p: [f32; 4]| [o[0] + p[0], o[1] + p[1], p[2], p[3]];
@@ -176,17 +187,27 @@ impl ToolbarFx {
                 let (had, has) = (self.pill2[2] > 0.0, pill2[2] > 0.0);
                 if moved {
                     let from = self.fade.level(now);
-                    self.ghost = Some(Ghost { origin: old, pill: self.pill, pill2: self.pill2, fade: UiFade::going_from(from, now), whole: true, split: 0.0, side: 0.0 });
+                    self.ghost = Some(Ghost { origin: old, pill: self.pill, pill2: self.pill2, fade: UiFade::going_from(from, now), whole: true, split: 0.0, side: 0.0, slide: UI_SLIDE });
                     self.fade.show(false, now);
                     self.panel = UiFade::full();
+                    self.panel_slide = UI_SLIDE;
                     keep = true;
                 } else if had != has {
                     let from = self.panel.level(now);
                     let seen = if has { self.ghost.as_ref().filter(|g| !g.whole && g.pill2[2] > 0.0).map_or(0.0, |g| g.fade.level(now)) } else { 0.0 };
                     let (side, split) =
                         if has { (panel_side(pill, pill2), panel_split(origin[1], pill, pill2)) } else { (panel_side(self.pill, self.pill2), panel_split(old[1], self.pill, self.pill2)) };
-                    self.ghost = Some(Ghost { origin: old, pill: self.pill, pill2: self.pill2, fade: UiFade::going_from(from, now), whole: false, split, side });
+                    self.ghost = Some(Ghost { origin: old, pill: self.pill, pill2: self.pill2, fade: UiFade::going_from(from, now), whole: false, split, side, slide: UI_SLIDE });
                     self.panel = UiFade::coming_from(seen, now);
+                    self.panel_slide = UI_SLIDE;
+                    keep = true;
+                } else if has {
+                    let from = self.panel.level(now);
+                    let (side, split) = (panel_side(pill, pill2), panel_split(origin[1], pill, pill2));
+                    self.ghost = Some(Ghost { origin: old, pill: self.pill, pill2: self.pill2, fade: UiFade::swap(from, 0.0, now), whole: false, split, side, slide: 0.0 });
+                    self.panel = UiFade::swap(0.0, 1.0, now);
+                    self.panel_slide = 0.0;
+                    self.swap = true;
                     keep = true;
                 }
             }
@@ -194,6 +215,7 @@ impl ToolbarFx {
                 self.ghost = None;
                 self.fade.show(self.origin.is_some(), now);
                 self.panel = UiFade::full();
+                self.panel_slide = UI_SLIDE;
             }
         }
         if keep && !drawn {
@@ -242,7 +264,8 @@ impl ToolbarFx {
             }
             let (side, split) = if own != 0.0 { (own, panel_split(o[1], self.pill, self.pill2)) } else { self.ghost.as_ref().filter(|g| !g.whole).map_or((0.0, 0.0), |g| (g.side, g.split)) };
             d.split = [split, side, 0.0, 0.0];
-            d.fx2 = [panel, if own != 0.0 { (1.0 - panel) * UI_SLIDE * scale } else { 0.0 }, 0.0, 0.0];
+            let swapping = self.swap && self.ghost.as_ref().is_some_and(|g| !g.whole);
+            d.fx2 = [panel, if own != 0.0 { (1.0 - panel) * self.panel_slide * scale } else { 0.0 }, if swapping { 1.0 } else { 0.0 }, 0.0];
         }
         if let (Some(g), Some(gl)) = (&self.ghost, ghost_level.filter(|gl| *gl > 0.002)) {
             d.ghost = [g.origin[0], g.origin[1], ghost_size[0], ghost_size[1]];
@@ -253,7 +276,7 @@ impl ToolbarFx {
                 d.ghost_glass2 = rect(g.origin, g.pill2);
             }
             d.ghost_fx = if g.whole { [gl, (1.0 - gl) * UI_RISE * scale, 0.0, 0.0] } else { [gl * level, (1.0 - level) * UI_RISE * scale, g.split, g.side] };
-            let slide = if g.pill2[2] > 0.0 { (1.0 - gl) * UI_SLIDE * scale } else { 0.0 };
+            let slide = if g.pill2[2] > 0.0 { (1.0 - gl) * g.slide * scale } else { 0.0 };
             d.ghost_r = [g.pill[3] / 2.0, g.pill2[3] / 2.0, slide, 0.0];
         }
         d
@@ -654,10 +677,7 @@ impl Gfx {
     }
 
     pub fn set_ui(&mut self, w: u32, h: u32, origin: (f32, f32), pill: [f32; 4], pill2: Option<[f32; 4]>) {
-        self.set_ui_at(w, h, origin, pill, pill2, Instant::now());
-    }
-
-    fn set_ui_at(&mut self, w: u32, h: u32, origin: (f32, f32), pill: [f32; 4], pill2: Option<[f32; 4]>, now: Instant) {
+        let now = Instant::now();
         let old = std::mem::replace(&mut self.ui, make_tex(&self.device, w, h, wgpu::TextureFormat::Rgba8Unorm));
         let drawn = std::mem::replace(&mut self.ui_written, false);
         if self.fx.place([origin.0, origin.1], pill, pill2.unwrap_or([0.0; 4]), drawn, now) {

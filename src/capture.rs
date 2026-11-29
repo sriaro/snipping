@@ -59,6 +59,10 @@ pub fn capture_virtual_screen() -> Result<Frame> {
             bail!("GetDC failed");
         }
         let mem = CreateCompatibleDC(Some(screen));
+        if mem.is_invalid() {
+            ReleaseDC(None, screen);
+            bail!("CreateCompatibleDC failed");
+        }
 
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
@@ -75,6 +79,7 @@ pub fn capture_virtual_screen() -> Result<Frame> {
             }
             let old = SelectObject(mem, HGDIOBJ(bitmap.0));
             let blt = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT);
+            let _ = GdiFlush();
             SelectObject(mem, old);
             if let Err(e) = blt {
                 let _ = DeleteObject(HGDIOBJ(bitmap.0));

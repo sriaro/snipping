@@ -18,11 +18,15 @@ pub struct ConvertPrefs {
     pub out_dir: Option<PathBuf>,
 }
 
+pub fn default_params(animation: bool) -> Params {
+    Params { animation, ..Params::new(if animation { Kind::Webp } else { Kind::Jpeg }) }
+}
+
 impl Default for ConvertPrefs {
     fn default() -> Self {
         Self {
-            params: Params::new(Kind::Webp),
-            anim: Params { animation: true, ..Params::new(Kind::Webp) },
+            params: default_params(false),
+            anim: default_params(true),
             threads: crate::par::workers(),
             template: "{name}".into(),
             exists: IfExists::Rename,

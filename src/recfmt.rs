@@ -257,7 +257,7 @@ fn webp_config(quality: u8) -> zenwebp::EncoderConfig {
 
 enum Sink {
     Mp4(crate::mp4::Mp4Writer),
-    Gif { enc: Encoder<Counting<std::io::BufWriter<std::fs::File>>>, pending: Option<Frame<'static>>, emitted_cs: u64 },
+    Gif { enc: Encoder<Counting<std::io::BufWriter<std::fs::File>>>, pending: Option<Frame<'static>>, emitted_cs: u64, sub: Vec<u8> },
     Webp(WebpOut),
 }
 
@@ -314,7 +314,7 @@ impl Pipeline {
             let w = Counting { inner: std::io::BufWriter::with_capacity(1 << 20, file), bytes: 0 };
             let mut enc = Encoder::new(w, out_size.0 as u16, out_size.1 as u16, &[])?;
             enc.set_repeat(Repeat::Infinite)?;
-            Sink::Gif { enc, pending: None, emitted_cs: 0 }
+            Sink::Gif { enc, pending: None, emitted_cs: 0, sub: Vec::new() }
         };
         Ok(Self {
             s,
@@ -386,8 +386,9 @@ impl Pipeline {
         let (rw, rh) = (x1 - x0, y1 - y0);
         match &mut self.sink {
             Sink::Mp4(_) => unreachable!(),
-            Sink::Gif { enc, pending, emitted_cs } => {
-                let mut sub = Vec::with_capacity(rw * rh * 4);
+            Sink::Gif { enc, pending, emitted_cs, sub } => {
+                sub.clear();
+                sub.reserve(rw * rh * 4);
                 for y in y0..y1 {
                     for x in x0..x1 {
                         let i = y * ow + x;
@@ -398,7 +399,7 @@ impl Pipeline {
                         }
                     }
                 }
-                let q = quantize(&sub, rw, rh, self.s.quality, self.s.dither);
+                let q = quantize(sub, rw, rh, self.s.quality, self.s.dither);
                 let frame = Frame {
                     width: rw as u16,
                     height: rh as u16,
@@ -438,7 +439,7 @@ impl Pipeline {
         drop(self.scaler);
         match self.sink {
             Sink::Mp4(w) => w.finish(),
-            Sink::Gif { mut enc, pending, emitted_cs } => {
+            Sink::Gif { mut enc, pending, emitted_cs, .. } => {
                 let Some(mut p) = pending else { bail!("nothing was recorded") };
                 let held = match (end, t0) {
                     (Some(e), Some(t)) => (e.saturating_duration_since(t).as_millis() as u64 / 10).saturating_sub(emitted_cs),

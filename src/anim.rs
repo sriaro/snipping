@@ -344,11 +344,12 @@ fn gif_plays_in<R: std::io::Read + std::io::Seek>(r: &mut R, budget: &mut Budget
                     if r.read_exact(&mut n).is_err() {
                         return 1;
                     }
-                    let mut id = vec![0u8; n[0] as usize];
-                    if r.read_exact(&mut id).is_err() {
+                    let mut id = [0u8; 255];
+                    let id = &mut id[..n[0] as usize];
+                    if r.read_exact(id).is_err() {
                         return 1;
                     }
-                    if matches!(&id[..], b"NETSCAPE2.0" | b"ANIMEXTS1.0") {
+                    if matches!(&*id, b"NETSCAPE2.0" | b"ANIMEXTS1.0") {
                         let mut sub = [0u8; 4];
                         if r.read_exact(&mut sub).is_err() || sub[0] < 3 || sub[1] != 1 {
                             return 1;
@@ -552,7 +553,7 @@ fn webp_frames(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
                 canvas[(y * cw + x0) * 4..(y * cw + x1) * 4].fill(0);
             }
         }
-        if f.x_offset as u64 + f.width as u64 > w as u64 || f.y_offset as u64 + f.height as u64 > h as u64 {
+        if f.width == 0 || f.height == 0 || f.x_offset as u64 + f.width as u64 > w as u64 || f.y_offset as u64 + f.height as u64 > h as u64 {
             bail!("WebP: frame {} of {n} is damaged", held.count + 1);
         }
         if webp_picture_size(f.bitstream, f.is_lossy).is_some_and(|s| s != (f.width, f.height)) {
@@ -572,7 +573,9 @@ fn webp_frames(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
                 BlendMethod::AlphaBlend => dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0).for_each(|(d, s)| blend_over(d, s)),
             }
         }
-        held.push(canvas.clone(), shown_ms(f.duration_ms))?;
+        let mut copy = crate::convert::pixel_capacity(canvas.len())?;
+        copy.extend_from_slice(&canvas);
+        held.push(copy, shown_ms(f.duration_ms))?;
         if f.dispose == DisposeMethod::Background {
             clear = Some([x0, y0, x1, y1]);
         }
@@ -937,7 +940,7 @@ impl<'p, W: Write> GifWriter<'p, W> {
         use gif::DisposalMethod;
         let (w, h) = (self.w, self.h);
         if self.canvas.is_empty() && self.plays != 1 {
-            let mut clear = vec![0u64; (w * h).div_ceil(64)];
+            let mut clear = crate::convert::pixel_buffer((w * h).div_ceil(64), 0u64)?;
             for (i, c) in pic.as_chunks::<4>().0.iter().enumerate() {
                 if c[3] == 0 {
                     clear[i / 64] |= 1 << (i % 64);
@@ -1113,7 +1116,7 @@ pub(crate) fn webp_still_chunks(still: &[u8]) -> &[u8] {
 pub(crate) fn webp_frame_head([x, y, w, h]: [u32; 4], ms: u32, chunks: usize) -> Result<Vec<u8>> {
     let mut head = b"ANMF".to_vec();
     head.extend_from_slice(&u32::try_from(16 + chunks)?.to_le_bytes());
-    for v in [x / 2, y / 2, w - 1, h - 1, ms.min(0xFF_FFFF)] {
+    for v in [x / 2, y / 2, w.saturating_sub(1), h.saturating_sub(1), ms.min(0xFF_FFFF)] {
         head.extend_from_slice(&u24(v));
     }
     head.push(2);

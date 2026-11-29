@@ -68,6 +68,7 @@ pub struct Config {
     pub theme: ThemeMode,
     pub remember_colors: bool,
     pub colors: [String; 9],
+    pub options: [String; 9],
     pub format: Kind,
     pub nested_capture: bool,
     pub shell_menu: u8,
@@ -102,6 +103,33 @@ pub fn color_string(color: usize, custom: Option<[u8; 3]>) -> String {
         Some(c) => format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]),
         None => format!("p{color}"),
     }
+}
+
+pub fn options_string(st: &crate::annot::Style) -> String {
+    format!("{},{},{},{},{},{},{}", st.width, st.strength, st.fill, st.arrow, st.dash, st.mosaic, st.bold)
+}
+
+pub fn apply_options(v: &str, st: &mut crate::annot::Style) -> bool {
+    const LIMITS: [(u32, u32); 7] = [(1, 12), (1, 12), (0, 2), (0, 4), (0, 1), (0, 1), (0, 1)];
+    let parts: Vec<&str> = v.trim().split(',').collect();
+    if parts.len() != LIMITS.len() {
+        return false;
+    }
+    let mut n = [0u32; 7];
+    for ((slot, part), (lo, hi)) in n.iter_mut().zip(&parts).zip(LIMITS) {
+        match part.trim().parse::<u32>() {
+            Ok(x) if (lo..=hi).contains(&x) => *slot = x,
+            _ => return false,
+        }
+    }
+    st.width = n[0];
+    st.strength = n[1] as u8;
+    st.fill = n[2] as u8;
+    st.arrow = n[3] as u8;
+    st.dash = n[4] as u8;
+    st.mosaic = n[5] as u8;
+    st.bold = n[6] as u8;
+    true
 }
 
 pub const DEFAULT_FILE_NAME: &str = "$yyyy-MM-dd_HH-mm-ss$";
@@ -156,7 +184,8 @@ pub fn expand_name(template: &str, t: &Stamp) -> String {
         }
     }
     let cleaned: String = out.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
-    let cleaned = cleaned.trim().trim_end_matches('.').chars().take(120).collect::<String>();
+    let cleaned = cleaned.trim().chars().take(120).collect::<String>();
+    let cleaned = cleaned.trim_end_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
     if cleaned.trim().is_empty() {
         return expand_name(DEFAULT_FILE_NAME, t);
     }
@@ -546,6 +575,7 @@ impl Config {
             theme: ThemeMode::System,
             remember_colors: true,
             colors: std::array::from_fn(|_| String::new()),
+            options: std::array::from_fn(|_| String::new()),
             format: Kind::Png,
             nested_capture: true,
             shell_menu: SHELL_MODERN,
@@ -601,6 +631,10 @@ impl Config {
                 if parse_color(v).is_some() {
                     cfg.colors[i] = v.trim().to_string();
                 }
+            } else if let Some((i, v)) = line.strip_prefix("options.").and_then(|r| r.split_once('=')).and_then(|(i, v)| Some((i.parse::<usize>().ok().filter(|i| *i < 9)?, v))) {
+                if apply_options(v, &mut crate::annot::Style::default()) {
+                    cfg.options[i] = v.trim().to_string();
+                }
             } else if let Some(v) = line.strip_prefix("theme=") {
                 if let Some(m) = ThemeMode::parse(v) {
                     cfg.theme = m;
@@ -654,7 +688,7 @@ impl Config {
         crate::convert::write_atomic(
             path,
             format!(
-                "{}auto_save={}\nsave_dir={}\nfile_name={}\ntheme={}\nremember_colors={}\nnested_capture={}\nshell_menu={}\nformat={}\ncompression={}\nquality={}\n{}{}{}",
+                "{}auto_save={}\nsave_dir={}\nfile_name={}\ntheme={}\nremember_colors={}\nnested_capture={}\nshell_menu={}\nformat={}\ncompression={}\nquality={}\n{}{}{}{}",
                 Action::ALL.iter().map(|a| format!("hotkey.{}={}\n", a.key(), self.hotkeys[a.index()])).collect::<String>(),
                 if self.auto_save { 1 } else { 0 },
                 self.save_dir.display(),
@@ -668,7 +702,8 @@ impl Config {
                 self.quality,
                 self.rec.lines(),
                 self.convert.lines(),
-                self.colors.iter().enumerate().filter(|(_, c)| !c.is_empty()).map(|(i, c)| format!("color.{i}={c}\n")).collect::<String>()
+                self.colors.iter().enumerate().filter(|(_, c)| !c.is_empty()).map(|(i, c)| format!("color.{i}={c}\n")).collect::<String>(),
+                self.options.iter().enumerate().filter(|(_, o)| !o.is_empty()).map(|(i, o)| format!("options.{i}={o}\n")).collect::<String>()
             )
             .as_bytes(),
         )?;

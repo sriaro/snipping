@@ -431,7 +431,9 @@ impl Pin {
 
     pub fn rotate(&mut self, clockwise: bool) {
         let (w, h) = (self.iw as usize, self.ih as usize);
-        let mut out = vec![0u8; self.img.len()];
+        let Ok(mut out) = crate::convert::pixel_buffer(self.img.len(), 0u8) else {
+            return;
+        };
         for y in 0..h {
             for x in 0..w {
                 let (nx, ny) = if clockwise { (h - 1 - y, x) } else { (y, w - 1 - x) };

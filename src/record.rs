@@ -322,7 +322,7 @@ fn sweep(dir: &Path, own: u32, alive: impl Fn(u32) -> bool) {
         return;
     };
     for e in entries.flatten() {
-        if rec_pid(&e.file_name().to_string_lossy()).is_some_and(|pid| pid != own && !alive(pid)) {
+        if e.file_type().is_ok_and(|t| t.is_file()) && rec_pid(&e.file_name().to_string_lossy()).is_some_and(|pid| pid != own && !alive(pid)) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -367,6 +367,10 @@ impl Grabber {
                 bail!("GetDC failed");
             }
             let mem = CreateCompatibleDC(Some(screen));
+            if mem.is_invalid() {
+                ReleaseDC(None, screen);
+                bail!("CreateCompatibleDC failed");
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -399,10 +403,10 @@ impl Grabber {
         let [x, y, w, h] = self.area;
         unsafe {
             BitBlt(self.mem, 0, 0, w, h, Some(self.screen), x, y, SRCCOPY | CAPTUREBLT).ok()?;
-            let _ = GdiFlush();
             let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
             if self.pointer >= 1 && GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0 {
                 if self.pointer >= 2 {
+                    let _ = GdiFlush();
                     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
                     let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) as u16 & 0x8000 != 0);
                     if down {
@@ -590,7 +594,11 @@ impl Border {
 
     fn draw(&self, area: [i32; 4]) -> Option<()> {
         let m = self.margin;
-        let (ww, wh) = (area[2] + 2 * m, area[3] + 2 * m);
+        let (ww, wh) = (area[2].checked_add(2 * m)?, area[3].checked_add(2 * m)?);
+        if ww <= 0 || wh <= 0 {
+            return None;
+        }
+        let len = (ww as usize).checked_mul(wh as usize)?.checked_mul(4)?;
         let mut pix = Pixmap::new(ww as u32, wh as u32)?;
         let mut paint = Paint::default();
         paint.set_color_rgba8(self.rgb[0], self.rgb[1], self.rgb[2], 255);
@@ -625,12 +633,15 @@ impl Border {
         }
         unsafe {
             let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
             let Some((bmp, bits)) = crate::menu::make_dib(dc, ww, wh) else {
                 let _ = DeleteDC(dc);
                 return None;
             };
             let old = SelectObject(dc, HGDIOBJ(bmp.0));
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (ww * wh * 4) as usize);
+            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, len);
             crate::menu::rgba_to_bgra(dst, pix.data());
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let pos = POINT { x: area[0] - m, y: area[1] - m };
