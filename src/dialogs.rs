@@ -162,7 +162,7 @@ impl IFileDialogEvents_Impl for CloseIfAsked_Impl {
         }
         let ready = { self.1.lock().unwrap_or_else(|e| e.into_inner()).take() };
         if let Some(ready) = ready {
-            ready();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ready));
         }
         Ok(())
     }

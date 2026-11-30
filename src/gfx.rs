@@ -732,7 +732,7 @@ impl Gfx {
                 let (w, h) = (bm.w.min(self.label_tex.w), bm.h.min(self.label_tex.h));
                 self.label_scratch.clear();
                 for row in 0..h {
-                    let start = (row * bm.w) as usize;
+                    let start = row as usize * bm.w as usize;
                     self.label_scratch.extend_from_slice(&bm.alpha[start..start + w as usize]);
                 }
                 self.queue.write_texture(

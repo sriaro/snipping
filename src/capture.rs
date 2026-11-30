@@ -19,7 +19,8 @@ impl Frame {
 
     pub fn crop_rgba(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> (u32, u32, Vec<u8>) {
         let (x1, y1) = (x1.min(self.w), y1.min(self.h));
-        let (cw, ch) = (x1.saturating_sub(x0) as usize, y1.saturating_sub(y0) as usize);
+        let (x0, y0) = (x0.min(x1), y0.min(y1));
+        let (cw, ch) = ((x1 - x0) as usize, (y1 - y0) as usize);
         let src = self.bgra();
         let mut out = vec![255u8; cw * ch * 4];
         for row in 0..ch {

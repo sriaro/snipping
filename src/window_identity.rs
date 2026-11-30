@@ -89,12 +89,14 @@ fn clear(store: &IPropertyStore) {
 }
 
 unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, id: usize, _: usize) -> LRESULT {
-    if message == WM_NCDESTROY {
-        if let Ok(store) = unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) } {
-            clear(&store);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if message == WM_NCDESTROY {
+            if let Ok(store) = unsafe { SHGetPropertyStoreForWindow::<IPropertyStore>(hwnd) } {
+                clear(&store);
+            }
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), id) };
         }
-        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass), id) };
-    }
+    }));
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 

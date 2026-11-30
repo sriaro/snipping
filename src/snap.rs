@@ -40,59 +40,74 @@ fn class_of(hwnd: HWND) -> String {
 }
 
 unsafe extern "system" fn on_window(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-    let st = unsafe { &mut *(lparam.0 as *mut State) };
-    unsafe {
-        if hwnd == st.skip || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return true.into();
-        }
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_TRANSPARENT.0 != 0 {
-            return true.into();
-        }
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
-        if cloaked != 0 {
-            return true.into();
-        }
-        if matches!(class_of(hwnd).as_str(), "Progman" | "WorkerW") {
-            return true.into();
-        }
-        let mut r = RECT::default();
-        let ok = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, size_of::<RECT>() as u32).is_ok();
-        if !ok && GetWindowRect(hwnd, &mut r).is_err() {
-            return true.into();
-        }
-        let Some(rect) = to_frame(r, st.frame, 24) else {
-            return true.into();
-        };
-        st.kids.clear();
-        let _ = EnumChildWindows(Some(hwnd), Some(on_child), LPARAM(st as *mut State as isize));
-        let children = st.kids.drain(..).filter_map(|c| clip_to(c, rect, 16.0)).collect();
-        st.out.push(SnapWin { rect, children });
+    if lparam.0 == 0 {
+        return true.into();
     }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let st = unsafe { &mut *(lparam.0 as *mut State) };
+        unsafe {
+            if hwnd == st.skip || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return;
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_TRANSPARENT.0 != 0 {
+                return;
+            }
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+            if cloaked != 0 {
+                return;
+            }
+            if matches!(class_of(hwnd).as_str(), "Progman" | "WorkerW") {
+                return;
+            }
+            let mut r = RECT::default();
+            let ok = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut _, size_of::<RECT>() as u32).is_ok();
+            if !ok && GetWindowRect(hwnd, &mut r).is_err() {
+                return;
+            }
+            let Some(rect) = to_frame(r, st.frame, 24) else {
+                return;
+            };
+            st.kids.clear();
+            let _ = EnumChildWindows(Some(hwnd), Some(on_child), LPARAM(st as *mut State as isize));
+            let children = st.kids.drain(..).filter_map(|c| clip_to(c, rect, 16.0)).collect();
+            st.out.push(SnapWin { rect, children });
+        }
+    }));
     true.into()
 }
 
 unsafe extern "system" fn on_child(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-    let st = unsafe { &mut *(lparam.0 as *mut State) };
-    unsafe {
-        if st.kids.len() < 200 && IsWindowVisible(hwnd).as_bool() {
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_ok()
-                && let Some(rect) = to_frame(r, st.frame, 16)
-            {
-                st.kids.push(rect);
+    if lparam.0 == 0 {
+        return true.into();
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let st = unsafe { &mut *(lparam.0 as *mut State) };
+        unsafe {
+            if st.kids.len() < 200 && IsWindowVisible(hwnd).as_bool() {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok()
+                    && let Some(rect) = to_frame(r, st.frame, 16)
+                {
+                    st.kids.push(rect);
+                }
             }
         }
-    }
+    }));
     true.into()
 }
 
 unsafe extern "system" fn on_monitor(_: HMONITOR, _: HDC, r: *mut RECT, lparam: LPARAM) -> windows::core::BOOL {
-    let st = unsafe { &mut *(lparam.0 as *mut State) };
-    if let Some(rect) = to_frame(unsafe { *r }, st.frame, 24) {
-        st.out.push(SnapWin { rect, children: Vec::new() });
+    if r.is_null() || lparam.0 == 0 {
+        return true.into();
     }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let st = unsafe { &mut *(lparam.0 as *mut State) };
+        if let Some(rect) = to_frame(unsafe { *r }, st.frame, 24) {
+            st.out.push(SnapWin { rect, children: Vec::new() });
+        }
+    }));
     true.into()
 }
 

@@ -7,11 +7,15 @@ pub(crate) const MAX_ICC: usize = 8 << 20;
 const MAX_TAGS: usize = 100;
 
 fn parse(icc: &[u8]) -> Result<ColorProfile> {
+    if icc.len() > MAX_ICC {
+        bail!("colour profile: too large");
+    }
     let count = icc.get(128..132).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
     if count > MAX_TAGS || 132 + 12 * count > icc.len() {
         bail!("colour profile: damaged tag table");
     }
-    let mut copy = icc.to_vec();
+    let mut copy = crate::convert::pixel_capacity(icc.len())?;
+    copy.extend_from_slice(icc);
     for tag in copy[132..132 + 12 * count].as_chunks_mut::<12>().0.iter_mut() {
         if matches!(&tag[..4], b"desc" | b"cprt" | b"dmnd" | b"dmdd" | b"vued" | b"targ") {
             tag[0] = 0;

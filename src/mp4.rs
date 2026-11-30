@@ -136,6 +136,9 @@ impl Mp4Writer {
             let attrs = attrs.ok_or_else(|| anyhow!("MP4: no attributes"))?;
             attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
             attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+            if std::fs::symlink_metadata(&self.path).is_ok() {
+                bail!("{}: file already exists", ctx("can't create the file"));
+            }
             let writer = MFCreateSinkWriterFromURL(&HSTRING::from(self.path.as_os_str()), None, &attrs).map_err(|e| anyhow!("{}: {e}", ctx("can't create the file")))?;
 
             let out = MFCreateMediaType()?;

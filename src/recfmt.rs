@@ -274,13 +274,13 @@ impl Scaler {
         Self { resizer: Resizer::new(), out: Image::new(w, h, PixelType::U8x4), options }
     }
 
-    fn scale(&mut self, px: &[u8], w: u32, h: u32) -> Result<&[u8]> {
+    fn scale_mut(&mut self, px: &[u8], w: u32, h: u32) -> Result<&mut [u8]> {
         use fast_image_resize::{IntoImageViewMut, images::TypedImageRef, pixels::U8x4};
         let src = TypedImageRef::<U8x4>::from_buffer(w, h, px).map_err(|e| anyhow!("resize: {e}"))?;
         let mut out = self.out.image_view_mut::<U8x4>().ok_or_else(|| anyhow!("resize: pixel type"))?;
         self.resizer.resize_typed(&src, &mut out, &self.options).map_err(|e| anyhow!("resize: {e}"))?;
         drop(out);
-        Ok(self.out.buffer())
+        Ok(self.out.buffer_mut())
     }
 }
 
@@ -339,17 +339,19 @@ impl Pipeline {
         self.t0.get_or_insert(at);
         self.last_at = Some(at);
         if let Sink::Mp4(w) = &mut self.sink {
-            let small = self.scaler.as_mut().map(|sc| sc.scale(bgra, iw, ih)).transpose()?;
+            let small = self.scaler.as_mut().map(|sc| sc.scale_mut(bgra, iw, ih).map(|b| &*b)).transpose()?;
             let t0 = self.t0.unwrap_or(at);
             w.write(at.saturating_duration_since(t0), small.unwrap_or(bgra))?;
             return Ok(Flow::Continue);
         }
-        for p in bgra.as_chunks_mut::<4>().0 {
+        let rgba: &mut [u8] = match self.scaler.as_mut() {
+            Some(sc) => sc.scale_mut(bgra, iw, ih)?,
+            None => bgra,
+        };
+        for p in rgba.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
             p[3] = 255;
         }
-        let small = self.scaler.as_mut().map(|sc| sc.scale(bgra, iw, ih)).transpose()?;
-        let rgba = small.unwrap_or(bgra);
 
         let tol = self.s.tolerance() as i16;
         let first = self.first;

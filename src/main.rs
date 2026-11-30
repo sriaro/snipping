@@ -1893,7 +1893,7 @@ impl App {
         }
         let (fw, fh) = (s.frame.w as i32, s.frame.h as i32);
         let (px, py) = ((self.cursor.0 as i32).clamp(0, fw - 1), (self.cursor.1 as i32).clamp(0, fh - 1));
-        let i = ((py * fw + px) * 4) as usize;
+        let i = (py as usize * fw as usize + px as usize) * 4;
         let b = s.frame.bgra();
         let rgb = [b[i + 2], b[i + 1], b[i]];
         let gpu = loupe::layout(self.cursor, (fw as f32, fh as f32), s.scale);
@@ -1908,7 +1908,7 @@ impl App {
         };
         let (fw, fh) = (s.frame.w as i32, s.frame.h as i32);
         let (px, py) = ((self.cursor.0 as i32).clamp(0, fw - 1), (self.cursor.1 as i32).clamp(0, fh - 1));
-        let i = ((py * fw + px) * 4) as usize;
+        let i = (py as usize * fw as usize + px as usize) * 4;
         let b = s.frame.bgra();
         let text = loupe::color_text([b[i + 2], b[i + 1], b[i]], s.hex_mode);
         match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
@@ -2409,6 +2409,16 @@ fn recordings_unsaved() -> bool {
 fn save_waiting() {
     for u in unsaved() {
         u.save_now();
+    }
+}
+
+fn recover_recordings(kept: Vec<PathBuf>, save_dir: &Path, template: &str) {
+    use std::os::windows::fs::MetadataExt;
+    for rec in kept {
+        let ext = record::ext_of(&rec);
+        let at = std::fs::metadata(&rec).ok().and_then(|m| config::stamp_at(m.last_write_time())).unwrap_or_else(config::now_stamp);
+        let stem = config::expand_name(template, &at);
+        let _ = store_recording(&rec, record::claim_name(save_dir, &stem, ext).map_err(|e| e.to_string()), &stem, ext, true);
     }
 }
 
@@ -3271,8 +3281,16 @@ fn harden_dll_search() {
     }
 }
 
+fn keep_heap_out_of_crash_reports() {
+    use windows::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags};
+    unsafe {
+        let _ = WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP);
+    }
+}
+
 fn main() -> Result<()> {
     harden_dll_search();
+    keep_heap_out_of_crash_reports();
     mem::init();
     std::panic::set_hook(Box::new(|_| {}));
     if let Some(code) = convert::run_decode_helper(&std::env::args_os().collect::<Vec<_>>()) {
@@ -3292,7 +3310,8 @@ fn main() -> Result<()> {
     let _ = shell_pkg::ensure_package_assets();
     let config = Config::load();
     shell_pkg::prepare_package(config.shell_menu == config::SHELL_MODERN);
-    std::thread::spawn(record::clean_stale);
+    let (save_dir, template) = (config.save_dir.clone(), config.file_name.clone());
+    std::thread::spawn(move || recover_recordings(record::clean_stale(), &save_dir, &template));
     Text::preload();
     let proxy_slot: Rc<RefCell<Option<EventLoopProxy<UserEvent>>>> = Rc::default();
     let hook_slot = proxy_slot.clone();
@@ -3300,6 +3319,9 @@ fn main() -> Result<()> {
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     builder.with_msg_hook(move |msg| {
         use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_CHAR};
+        if msg.is_null() {
+            return false;
+        }
         let msg = unsafe { &*(msg as *const MSG) };
         if msg.message == WM_CHAR {
             let unit = msg.wParam.0 as u16;

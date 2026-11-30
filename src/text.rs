@@ -431,7 +431,7 @@ impl Text {
 
     pub fn render(&self, s: &str, px: f32) -> Bitmap {
         let (glyphs, w, h) = self.run(s, px);
-        let mut alpha = vec![0u8; (w * h) as usize];
+        let mut alpha = vec![0u8; w as usize * h as usize];
         for g in &glyphs {
             for row in 0..g.h as i32 {
                 for col in 0..g.w as i32 {
@@ -440,7 +440,7 @@ impl Text {
                         continue;
                     }
                     let a = g.cov[row as usize * g.w + col as usize];
-                    let dst = &mut alpha[(y as u32 * w + x as u32) as usize];
+                    let dst = &mut alpha[y as usize * w as usize + x as usize];
                     *dst = (*dst).max(a);
                 }
             }
@@ -496,7 +496,7 @@ impl Text {
                     if dx < 0 || dy < 0 || dx >= pw || dy >= ph {
                         continue;
                     }
-                    let i = ((dy * pw + dx) * 4) as usize;
+                    let i = (dy as usize * pw as usize + dx as usize) * 4;
                     blend(&mut data[i..i + 4], color, (g.cov[row as usize * g.w + col as usize] as u32 * fade) >> 8);
                 }
             }
@@ -527,7 +527,7 @@ impl Text {
         let data = pix.data_mut();
         for row in r0..r1 {
             let src = &m.cov[row as usize * m.w..][c0 as usize..c1 as usize];
-            let at = (((oy + row) * pw + ox + c0) * 4) as usize;
+            let at = ((oy + row) as usize * pw as usize + (ox + c0) as usize) * 4;
             for (&c, d) in src.iter().zip(data[at..at + src.len() * 4].as_chunks_mut::<4>().0) {
                 blend(d, color, (c as u32 * fade) >> 8);
             }

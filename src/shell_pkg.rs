@@ -738,48 +738,51 @@ fn process_image(process: windows::Win32::Foundation::HANDLE) -> Option<String> 
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
+pub(crate) fn processes_named(name: &std::ffi::OsStr) -> Option<Vec<u32>> {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
+    };
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut found = Vec::new();
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while more {
+        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+        if OsString::from_wide(&entry.szExeFile[..len]).eq_ignore_ascii_case(name) {
+            found.push(entry.th32ProcessID);
+        }
+        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    Some(found)
+}
+
 fn end_servers(exe_name: &std::ffi::OsStr) -> usize {
     use windows::Win32::{
         Foundation::{CloseHandle, WAIT_OBJECT_0},
-        System::{
-            Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
-            Threading::{GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject},
-        },
-    };
-    let Some(want) = exe_name.to_str() else {
-        return 0;
+        System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject},
     };
     let Ok(exe) = std::env::current_exe() else {
         return 0;
     };
     let current = strip_extended_prefix(&exe.to_string_lossy());
-    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return 0;
-    };
     let me = unsafe { GetCurrentProcessId() };
-    let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
     let mut ended = 0;
-    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
-    while more {
-        let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-        if entry.th32ProcessID != me && name.eq_ignore_ascii_case(want) {
-            let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
-            if let Ok(process) = unsafe { OpenProcess(access, false, entry.th32ProcessID) } {
-                let same = process_image(process).is_some_and(|image| strip_extended_prefix(&image).eq_ignore_ascii_case(&current));
-                if same {
-                    let server = command_line(process).is_some_and(|c| is_server_command_line(&c));
-                    if server && unsafe { TerminateProcess(process, 1) }.is_ok() {
-                        ended += 1;
-                        let _ = unsafe { WaitForSingleObject(process, 5000) } == WAIT_OBJECT_0;
-                    }
+    for pid in processes_named(exe_name).unwrap_or_default().into_iter().filter(|&pid| pid != me) {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        if let Ok(process) = unsafe { OpenProcess(access, false, pid) } {
+            let same = process_image(process).is_some_and(|image| strip_extended_prefix(&image).eq_ignore_ascii_case(&current));
+            if same {
+                let server = command_line(process).is_some_and(|c| is_server_command_line(&c));
+                if server && unsafe { TerminateProcess(process, 1) }.is_ok() {
+                    ended += 1;
+                    let _ = unsafe { WaitForSingleObject(process, 5000) } == WAIT_OBJECT_0;
                 }
-                let _ = unsafe { CloseHandle(process) };
             }
+            let _ = unsafe { CloseHandle(process) };
         }
-        more = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
     }
-    let _ = unsafe { CloseHandle(snapshot) };
     ended
 }
 

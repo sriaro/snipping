@@ -88,16 +88,10 @@ pub fn start(area: [i32; 4], settings: Settings, done: impl FnOnce(Result<PathBu
     check_area(area)?;
     let [_, _, w, h] = area;
     let work = work_dir();
-    sweep(&work, std::process::id(), process_alive);
+    sweep(&work);
     let path = work.join(format!("snipping-rec-{}-{}.{}.part", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()), settings.ext()));
     let pipeline = if settings.mp4 {
-        match crate::recfmt::Pipeline::new_mp4(settings, (w as u32, h as u32), path.clone()) {
-            Ok(pipeline) => pipeline,
-            Err(e) => {
-                let _ = std::fs::remove_file(&path);
-                return Err(e);
-            }
-        }
+        crate::recfmt::Pipeline::new_mp4(settings, (w as u32, h as u32), path.clone())?
     } else {
         let file = create_recording_file(&path).map_err(|e| anyhow!("can't create the recording file: {e}"))?;
         crate::recfmt::Pipeline::new(settings, (w as u32, h as u32), file).inspect_err(|_| {
@@ -305,47 +299,59 @@ pub fn ext_of(tmp: &Path) -> &'static str {
     }
 }
 
+fn regular_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.is_symlink())
+}
+
 pub(crate) fn work_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Snipping").join("tmp")).filter(|d| std::fs::create_dir_all(d).is_ok()).unwrap_or_else(std::env::temp_dir)
+    std::env::var_os("LOCALAPPDATA")
+        .map(|d| PathBuf::from(d).join("Snipping").join("tmp"))
+        .filter(|d| !std::fs::symlink_metadata(d).is_ok_and(|m| m.is_symlink() || !m.is_dir()) && std::fs::create_dir_all(d).is_ok() && regular_dir(d))
+        .unwrap_or_else(std::env::temp_dir)
 }
 
-pub fn clean_stale() {
-    let own = std::process::id();
-    if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Snipping").join("tmp")) {
-        sweep(&dir, own, process_alive);
+pub fn clean_stale() -> Vec<PathBuf> {
+    let mut kept = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Snipping").join("tmp")).filter(|d| regular_dir(d)).map(|d| sweep(&d)).unwrap_or_default();
+    let temp = std::env::temp_dir();
+    if regular_dir(&temp) {
+        kept.extend(sweep(&temp));
     }
-    sweep(&std::env::temp_dir(), own, process_alive);
+    kept
 }
 
-fn sweep(dir: &Path, own: u32, alive: impl Fn(u32) -> bool) {
+fn sweep(dir: &Path) -> Vec<PathBuf> {
+    let mut kept = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return kept;
     };
+    let own = std::process::id();
+    let mut live = None;
     for e in entries.flatten() {
-        if e.file_type().is_ok_and(|t| t.is_file()) && rec_pid(&e.file_name().to_string_lossy()).is_some_and(|pid| pid != own && !alive(pid)) {
-            let _ = std::fs::remove_file(e.path());
+        let Some((pid, finished)) = rec_owner(&e.file_name().to_string_lossy()) else {
+            continue;
+        };
+        if e.file_type().is_ok_and(|t| t.is_file()) && pid != own && live.get_or_insert_with(|| running_copies(own)).as_ref().is_some_and(|l| !l.contains(&pid)) {
+            if finished {
+                kept.push(e.path());
+            } else {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
+    kept
 }
 
-fn rec_pid(name: &str) -> Option<u32> {
-    name.strip_prefix("snipping-rec-").or_else(|| name.strip_prefix("snipping-estimate-"))?.split('-').next()?.parse().ok()
+fn running_copies(own: u32) -> Option<Vec<u32>> {
+    let name = std::env::current_exe().ok()?.file_name()?.to_os_string();
+    crate::shell_pkg::processes_named(&name).filter(|pids| pids.contains(&own))
 }
 
-fn process_alive(pid: u32) -> bool {
-    use windows::Win32::{
-        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT},
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+fn rec_owner(name: &str) -> Option<(u32, bool)> {
+    let (rest, finished) = match name.strip_prefix("snipping-kept-") {
+        Some(rest) => (rest, true),
+        None => (name.strip_prefix("snipping-rec-").or_else(|| name.strip_prefix("snipping-estimate-"))?, false),
     };
-    unsafe {
-        let process = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            Ok(p) => p,
-            Err(e) => return e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
-        };
-        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
-        let _ = CloseHandle(process);
-        running
-    }
+    Some((rest.split('-').next()?.parse().ok()?, finished))
 }
 
 struct Grabber {
@@ -476,12 +482,19 @@ pub fn move_file(rec: &mut PathBuf, to: &Path) -> std::io::Result<()> {
 }
 
 fn copy_file(rec: &mut PathBuf, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
     if let Ok(kept) = keep(rec) {
         *rec = kept;
     }
-    let copied = File::open(&*rec).and_then(|f| crate::convert::copy_atomic(f, to));
+    let open_link = windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0;
+    let copied = std::fs::OpenOptions::new().read(true).custom_flags(open_link).open(&*rec).and_then(|f| {
+        if f.metadata()?.file_type().is_symlink() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "recording source is a symbolic link"));
+        }
+        crate::convert::copy_atomic(f, to)
+    });
     if let Err(e) = copied {
-        if std::fs::metadata(to).is_ok_and(|m| m.len() == 0) {
+        if std::fs::symlink_metadata(to).is_ok_and(|m| m.is_file() && m.len() == 0) {
             let _ = std::fs::remove_file(to);
         }
         return Err(e);

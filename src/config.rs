@@ -146,7 +146,27 @@ pub struct Stamp {
 
 pub fn now_stamp() -> Stamp {
     use windows::Win32::System::SystemInformation::GetLocalTime;
-    let t = unsafe { GetLocalTime() };
+    stamp_of(&unsafe { GetLocalTime() })
+}
+
+pub fn stamp_at(filetime: u64) -> Option<Stamp> {
+    use windows::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    };
+    if filetime == 0 {
+        return None;
+    }
+    let at = FILETIME { dwLowDateTime: filetime as u32, dwHighDateTime: (filetime >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&at, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some(stamp_of(&local))
+}
+
+fn stamp_of(t: &windows::Win32::Foundation::SYSTEMTIME) -> Stamp {
     Stamp { year: t.wYear, month: t.wMonth, day: t.wDay, hour: t.wHour, minute: t.wMinute, second: t.wSecond, millis: t.wMilliseconds }
 }
 
@@ -243,7 +263,11 @@ fn writable(dir: &std::path::Path) -> bool {
 
 fn location_at(path: &std::path::Path) -> Option<PathBuf> {
     let text = String::from_utf8(read_settings(path).ok()?).ok()?;
-    let dir = PathBuf::from(text.lines().next()?.trim());
+    let line = text.lines().next()?.trim();
+    if line.chars().any(char::is_control) {
+        return None;
+    }
+    let dir = PathBuf::from(line);
     dir.is_absolute().then_some(dir)
 }
 
@@ -640,12 +664,14 @@ impl Config {
                     cfg.theme = m;
                 }
             } else if let Some(v) = line.strip_prefix("file_name=") {
-                if !v.trim().is_empty() && v.trim().chars().count() <= 120 {
-                    cfg.file_name = v.trim().to_string();
+                let t = v.trim();
+                if !t.is_empty() && t.chars().count() <= 120 && !t.chars().any(char::is_control) {
+                    cfg.file_name = t.to_string();
                 }
             } else if let Some(v) = line.strip_prefix("save_dir=") {
-                let dir = PathBuf::from(v.trim());
-                if dir.is_absolute() && !v.contains('\u{FFFD}') {
+                let t = v.trim();
+                let dir = PathBuf::from(t);
+                if dir.is_absolute() && !t.contains('\u{FFFD}') && !t.chars().any(char::is_control) {
                     cfg.save_dir = dir;
                 }
             }

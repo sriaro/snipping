@@ -96,7 +96,7 @@ fn with<R>(f: impl FnOnce(&Hooks) -> R) -> Option<R> {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_QUERYENDSESSION => {
             if with(|h| (h.busy)()).unwrap_or(false) {
                 let _ = unsafe { ShutdownBlockReasonCreate(hwnd, REASON) };
@@ -112,7 +112,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_CLOSE => LRESULT(0),
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
 }
 
 struct Saver {

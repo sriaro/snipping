@@ -765,6 +765,10 @@ fn mosaic_brush(pix: &mut Pixmap, pts: &[Pt], d: f32, blur: bool, block: f32, cx
             if a == 0 {
                 continue;
             }
+            if a == 255 {
+                dp.copy_from_slice(tp);
+                continue;
+            }
             let a = a as u32;
             for k in 0..4 {
                 dp[k] = ((tp[k] as u32 * a + dp[k] as u32 * (255 - a) + 127) / 255) as u8;
@@ -875,7 +879,7 @@ fn mosaic(pix: &mut Pixmap, a: Pt, b: Pt, blur: bool, block: f32, cx: &Ctx) {
                     let fy = (y + oy).clamp(0, fh - 1);
                     for x in bx0..bx1 {
                         let fx = (x + ox).clamp(0, fw - 1);
-                        let i = ((fy * fw + fx) * 4) as usize;
+                        let i = (fy as usize * fw as usize + fx as usize) * 4;
                         bl += src[i] as u32;
                         g += src[i + 1] as u32;
                         r += src[i + 2] as u32;
@@ -898,33 +902,36 @@ fn mosaic(pix: &mut Pixmap, a: Pt, b: Pt, blur: bool, block: f32, cx: &Ctx) {
     };
     let paint_row = |y: i32, row: &mut [u8]| {
         let ly = y - iy0;
-        for x in ix0..ix1 {
-            let lx = x - ix0;
-            let rgb = if blur {
-                let (c0, c1, fx) = between(lx, cols);
-                let (r0, r1, fy) = between(ly, rows);
-                let at = |c: i32, r: i32| cells[(r * cols + c) as usize];
-                let (p00, p10, p01, p11) = (at(c0, r0), at(c1, r0), at(c0, r1), at(c1, r1));
-                let mut out = [0.0f32; 3];
+        if blur {
+            let (r0, r1, fy) = between(ly, rows);
+            let row0 = (r0 * cols) as usize;
+            let row1 = (r1 * cols) as usize;
+            for x in ix0..ix1 {
+                let (c0, c1, fx) = between(x - ix0, cols);
+                let (p00, p10, p01, p11) = (cells[row0 + c0 as usize], cells[row0 + c1 as usize], cells[row1 + c0 as usize], cells[row1 + c1 as usize]);
+                let i = (x * 4) as usize;
                 for k in 0..3 {
                     let top = p00[k] + (p10[k] - p00[k]) * fx;
                     let bot = p01[k] + (p11[k] - p01[k]) * fx;
-                    out[k] = top + (bot - top) * fy;
+                    row[i + k] = (top + (bot - top) * fy).round() as u8;
                 }
-                out
-            } else {
-                cells[((ly / block) * cols + lx / block) as usize]
-            };
-            let i = (x * 4) as usize;
-            row[i] = rgb[0].round() as u8;
-            row[i + 1] = rgb[1].round() as u8;
-            row[i + 2] = rgb[2].round() as u8;
-            row[i + 3] = 255;
+                row[i + 3] = 255;
+            }
+        } else {
+            let base = ((ly / block) * cols) as usize;
+            for x in ix0..ix1 {
+                let rgb = cells[base + ((x - ix0) / block) as usize];
+                let i = (x * 4) as usize;
+                row[i] = rgb[0].round() as u8;
+                row[i + 1] = rgb[1].round() as u8;
+                row[i + 2] = rgb[2].round() as u8;
+                row[i + 3] = 255;
+            }
         }
     };
     let data = pix.data_mut();
-    let region = &mut data[(iy0 * pw * 4) as usize..(iy1 * pw * 4) as usize];
-    crate::par::rows(region, (pw * 4) as usize, |ry, row| paint_row(iy0 + ry as i32, row));
+    let region = &mut data[iy0 as usize * pw as usize * 4..iy1 as usize * pw as usize * 4];
+    crate::par::rows(region, pw as usize * 4, |ry, row| paint_row(iy0 + ry as i32, row));
 }
 
 fn points_span(pts: &[Pt]) -> (Pt, Pt) {

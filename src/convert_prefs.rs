@@ -96,7 +96,7 @@ impl ConvertPrefs {
             }
             "template" => {
                 let t = v.trim();
-                if !t.is_empty() && t.chars().count() <= 120 {
+                if !t.is_empty() && t.chars().count() <= 120 && !t.chars().any(char::is_control) {
                     self.template = t.to_string();
                 }
             }
@@ -108,8 +108,9 @@ impl ConvertPrefs {
             "height" => self.height = number(v).unwrap_or_else(|| self.height.clone()),
             "filter" => self.filter = by_name(&FILTER, v).unwrap_or(self.filter),
             "folder" => {
-                let dir = PathBuf::from(v.trim());
-                self.out_dir = (dir.is_absolute() && !v.contains('\u{FFFD}')).then_some(dir);
+                let t = v.trim();
+                let dir = PathBuf::from(t);
+                self.out_dir = (dir.is_absolute() && !t.contains('\u{FFFD}') && !t.chars().any(char::is_control)).then_some(dir);
             }
             _ => return false,
         }

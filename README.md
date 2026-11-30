@@ -51,7 +51,7 @@ Windows 11 only puts apps with a package identity in the new right-click menu. S
 ## Files and settings
 
 - Settings are in the `data` folder beside `Snipping.exe` (`data\config.txt`), or in a folder chosen in Settings. Only a chosen folder is remembered in `data\Snipping.location`; the default `data` folder needs no pointer, and moving the application folder therefore moves the settings too. Keep a chosen settings folder out of places other users can write to.
-- Recordings in progress are kept in `%LOCALAPPDATA%\Snipping\tmp` until saved.
+- Recordings in progress are kept in `%LOCALAPPDATA%\Snipping\tmp` until saved. A finished recording still there after Snipping stopped unexpectedly is moved to the save folder the next time Snipping starts.
 - Files handed over by the Explorer menu pass through `%TEMP%\snipping-requests`.
 - The Explorer menu adds entries under `HKCU\Software\Classes`. On Windows 11 with Developer Mode, the menu is a per-user package whose files are in `%LOCALAPPDATA%\Snipping\shellext`. Set the menu to Off before deleting Snipping.
 - Start with Windows adds a `Snipping` value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.

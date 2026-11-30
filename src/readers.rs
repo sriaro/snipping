@@ -225,7 +225,7 @@ pub fn psd(bytes: &[u8]) -> Result<Rgba> {
     let layers = resources + 4 + be32(resources)?;
     let image_data = layers + 4 + be32(layers)?;
     let mut at = resources + 4;
-    while at + 12 <= layers && &bytes[at..at + 4] == b"8BIM" {
+    while at + 12 <= layers.min(bytes.len()) && &bytes[at..at + 4] == b"8BIM" {
         let id = u16::from_be_bytes([bytes[at + 4], bytes[at + 5]]);
         let name = (bytes[at + 6] as usize + 2) & !1;
         let size = be32(at + 6 + name)?;
@@ -397,6 +397,13 @@ pub fn raw(bytes: &[u8]) -> Result<Rgba> {
     let w = u32::try_from(img.width).map_err(|_| anyhow!("RAW: the picture is too large"))?;
     let h = u32::try_from(img.height).map_err(|_| anyhow!("RAW: the picture is too large"))?;
     check_size(w, h)?;
+    let samples = match &img.data {
+        rawloader::RawImageData::Integer(d) => d.len(),
+        rawloader::RawImageData::Float(d) => d.len(),
+    };
+    if img.cpp == 0 || samples < img.width.saturating_mul(img.height).saturating_mul(img.cpp) {
+        bail!("RAW: the decoder returned too little data");
+    }
     let transverse = img.orientation.to_u16() == 7;
     let mut pipeline = imagepipe::Pipeline::new(img);
     if transverse {

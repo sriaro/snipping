@@ -149,6 +149,12 @@ pub(crate) fn pixel_buffer<T: Copy>(len: usize, fill: T) -> Result<Vec<T>> {
     Ok(v)
 }
 
+fn copied_pixels(rgba: &[u8]) -> Result<Vec<u8>> {
+    let mut v = pixel_capacity(rgba.len())?;
+    v.extend_from_slice(rgba);
+    Ok(v)
+}
+
 fn rgb_of(rgba: &[u8], bg: [u8; 3]) -> Result<Vec<u8>> {
     let mut out = pixel_capacity(rgba.len() / 4 * 3)?;
     for p in rgba.as_chunks::<4>().0.iter() {
@@ -240,7 +246,7 @@ pub fn encode(p: &Params, w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     guarded("encoding", || {
         check_buffer(w, h, rgba)?;
         if let Some((mode, filter)) = p.resize {
-            let (px, nw, nh) = resize(rgba.to_vec(), w, h, mode, filter)?;
+            let (px, nw, nh) = resize(copied_pixels(rgba)?, w, h, mode, filter)?;
             return encode_exact(p, nw, nh, &px, None);
         }
         encode_exact(p, w, h, rgba, None)
@@ -300,7 +306,7 @@ fn encode_exact(p: &Params, w: u32, h: u32, rgba: &[u8], icc: Option<&[u8]>) -> 
         Kind::Gif => out = crate::anim::still_gif(p, w, h, rgba)?,
         Kind::Ico => {
             let (iw, ih, data) = if w > 256 || h > 256 {
-                let (d, nw, nh) = resize(rgba.to_vec(), w, h, ResizeMode::Fit(256, 256), ResizeFilter::Lanczos)?;
+                let (d, nw, nh) = resize(copied_pixels(rgba)?, w, h, ResizeMode::Fit(256, 256), ResizeFilter::Lanczos)?;
                 (nw, nh, std::borrow::Cow::Owned(d))
             } else {
                 (w, h, std::borrow::Cow::Borrowed(rgba))
@@ -1920,9 +1926,19 @@ fn write_animation<'a>(src: &Source, p: &Params, dir: &Path, made: &'a Folders, 
 
 fn make_still_bytes(src: &Source, p: &Params, stop: &Stop) -> Result<(u32, u32, Vec<u8>)> {
     check_cancelled(stop)?;
+    if let Source::Pixels { rgba, w, h, .. } = src
+        && p.resize.is_none()
+        && !(p.kind == Kind::Ico && (*w > 256 || *h > 256))
+    {
+        let bytes = guarded("encoding", || {
+            check_buffer(*w, *h, rgba)?;
+            encode_exact(p, *w, *h, rgba, None)
+        })?;
+        return Ok((*w, *h, bytes));
+    }
     let pic = match src {
         Source::File(path) => guarded("decoding", || decode_unguarded(path, stop))?,
-        Source::Pixels { rgba, w, h, .. } => plain(Decoded::Eight((**rgba).clone(), *w, *h)),
+        Source::Pixels { rgba, w, h, .. } => plain(Decoded::Eight(copied_pixels(rgba)?, *w, *h)),
     };
     encode_still_picture(pic, p, stop)
 }
@@ -1976,7 +1992,7 @@ pub fn estimate(src: &Source, p: &Params) -> Result<Estimate> {
 fn estimate_unguarded(src: &Source, p: &Params) -> Result<Estimate> {
     let pic = match src {
         Source::File(path) => decode_picture(path)?,
-        Source::Pixels { rgba, w, h, .. } => plain(Decoded::Eight((**rgba).clone(), *w, *h)),
+        Source::Pixels { rgba, w, h, .. } => plain(Decoded::Eight(copied_pixels(rgba)?, *w, *h)),
     };
     let anim = if let Source::File(path) = src
         && p.animation
@@ -2012,7 +2028,7 @@ fn estimate_unguarded(src: &Source, p: &Params) -> Result<Estimate> {
                     None
                 };
                 let (ow, oh, bytes) = if p.kind == Kind::Ico && (w > 256 || h > 256) {
-                    let (ico, ow, oh) = resize(reference.clone(), w, h, ResizeMode::Fit(256, 256), ResizeFilter::Lanczos)?;
+                    let (ico, ow, oh) = resize(copied_pixels(&reference)?, w, h, ResizeMode::Fit(256, 256), ResizeFilter::Lanczos)?;
                     check_buffer(ow, oh, &ico)?;
                     let bytes = encode_exact(p, ow, oh, &ico, None)?;
                     (ow, oh, bytes)

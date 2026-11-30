@@ -76,7 +76,7 @@ impl Shaper {
             let inv = 255 - ca;
             for yy in (oy + gy).max(0)..(oy + gy + gh as i32).min(ph) {
                 for xx in (ox + gx).max(0)..(ox + gx + gw as i32).min(pw) {
-                    let i = ((yy * pw + xx) * 4) as usize;
+                    let i = (yy as usize * pw as usize + xx as usize) * 4;
                     data[i] = ((c.r() as u32 * ca + data[i] as u32 * inv) / 255) as u8;
                     data[i + 1] = ((c.g() as u32 * ca + data[i + 1] as u32 * inv) / 255) as u8;
                     data[i + 2] = ((c.b() as u32 * ca + data[i + 2] as u32 * inv) / 255) as u8;
