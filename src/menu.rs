@@ -1,35 +1,23 @@
-use crate::{par, text::Text};
-use std::{
-    cell::RefCell,
-    ffi::c_void,
-    rc::Rc,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering::SeqCst},
-    },
-    time::Instant,
-};
-use tiny_skia::{BlendMode, Color, FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pattern, Pixmap, PixmapMut, Point, SpreadMode, Stroke, Transform};
-use windows::{
-    Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
-        Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
-            GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
-        },
-        System::LibraryLoader::GetModuleHandleW,
-        UI::{
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP},
-            WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, KillTimer, LoadCursorW,
-                PostMessageW, RegisterClassExW, SM_CXDRAG, SM_CYDRAG, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, ULW_ALPHA, USER_TIMER_MINIMUM,
-                UpdateLayeredWindow, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_TIMER,
-                WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-            },
-        },
-    },
-    core::w,
-};
+use crate::par;
+use crate::settings::{self, *};
+use crate::text::Text;
+use crate::toolbar::{frame, rrect};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::{replace, size_of};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, Once};
+use std::thread::{self, LocalKey};
+use std::time::{Duration, Instant};
+use tiny_skia::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::{Dwm::DwmFlush, Gdi::*};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+use windows::core::{PCWSTR, w};
 
 #[derive(Clone)]
 pub enum Entry {
@@ -87,12 +75,12 @@ const TEXT_PX: f32 = 13.5;
 pub(crate) const ANIM_MS: f32 = 460.0;
 const STAGGER: f32 = 1.0;
 const DROP_PX: f32 = 20.0;
-const EASE_DROP: crate::settings::Ease = crate::settings::Ease::Bezier(0.25, 0.46, 0.45, 0.94);
-pub(crate) const EASE_FADE: crate::settings::Ease = crate::settings::Ease::Bezier(0.3, 0.0, 0.6, 1.0);
+const EASE_DROP: Ease = Ease::Bezier(0.25, 0.46, 0.45, 0.94);
+pub(crate) const EASE_FADE: Ease = Ease::Bezier(0.3, 0.0, 0.6, 1.0);
 pub(crate) const CLOSE_MS: f32 = 300.0;
 const CLOSE_STAGGER: f32 = 0.6;
 const CLOSE_RISE_PX: f32 = 10.0;
-const EASE_CLOSE: crate::settings::Ease = crate::settings::Ease::Bezier(0.15, 0.2, 0.6, 1.0);
+const EASE_CLOSE: Ease = Ease::Bezier(0.15, 0.2, 0.6, 1.0);
 const FOLD_FAIL_LIMIT: u32 = 3;
 const OPEN_FRAMES: usize = 0;
 const CLOSE_FRAMES: usize = 1;
@@ -149,16 +137,13 @@ pub(crate) fn pal(dark: bool) -> MenuPal {
 
 struct Level {
     hwnd: HWND,
+    dib: LayeredDib,
     entries: Vec<Entry>,
     rows: Vec<(f32, f32)>,
     body: [i32; 4],
     hover: Option<usize>,
     parent_row: Option<usize>,
     backdrop: Option<Pixmap>,
-    dc: HDC,
-    bmp: HBITMAP,
-    bits: *mut c_void,
-    size: (i32, i32),
     born: Instant,
     from_bottom: bool,
     base: Option<Pixmap>,
@@ -177,7 +162,7 @@ struct State {
 }
 
 #[derive(PartialEq)]
-enum Open {
+pub(crate) enum Open {
     Plain,
     Passive,
     Above,
@@ -201,57 +186,66 @@ thread_local! {
     static CLOSING: RefCell<Option<Arc<Fade>>> = const { RefCell::new(None) };
 }
 
-fn tls<T: 'static, R>(key: &'static std::thread::LocalKey<T>, f: impl FnOnce(&T) -> R) -> Option<R> {
+fn tls<T: 'static, R>(key: &'static LocalKey<T>, f: impl FnOnce(&T) -> R) -> Option<R> {
     key.try_with(f).ok()
 }
 
-fn take_state() -> Option<State> {
-    tls(&STATE, |c| c.try_borrow_mut().ok().and_then(|mut g| g.take())).flatten()
+pub(crate) fn with_tls<T: 'static, R>(key: &'static LocalKey<RefCell<Option<T>>>, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+    tls(key, |c| c.try_borrow_mut().ok()?.as_mut().map(f)).flatten()
 }
 
-fn take_closing() -> Option<Arc<Fade>> {
-    tls(&CLOSING, |c| c.try_borrow_mut().ok().and_then(|mut g| g.take())).flatten()
+pub(crate) fn track_leave(hwnd: HWND) {
+    let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+    unsafe {
+        let _ = TrackMouseEvent(&mut t);
+    }
 }
 
-fn end(fade: &Fade) -> bool {
-    let closing = fade.closing.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let there = closing.is_some();
-    drop(closing);
-    there
+pub(crate) fn take_tls<T: 'static>(key: &'static LocalKey<RefCell<Option<T>>>) -> Option<T> {
+    tls(key, |c| c.try_borrow_mut().ok().and_then(|mut g| g.take())).flatten()
+}
+
+pub(crate) fn polyline(pts: &[(f32, f32)], close: bool) -> Option<tiny_skia::Path> {
+    let (&(x0, y0), rest) = pts.split_first()?;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    for &(x, y) in rest {
+        pb.line_to(x, y);
+    }
+    if close {
+        pb.close();
+    }
+    pb.finish()
+}
+
+pub(crate) fn catch_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, f: impl FnOnce() -> LRESULT) -> LRESULT {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
+}
+
+fn finish_fade_state(fade: &Fade) -> bool {
+    par::lock(&fade.closing).take().is_some()
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    tls(&STATE, |c| {
-        let mut g = c.try_borrow_mut().ok()?;
-        g.as_mut().map(f)
-    })
-    .flatten()
+    with_tls(&STATE, f)
 }
 
 pub fn show(at: (i32, i32), entries: Vec<Entry>, scale: f32, dark: bool, text: Arc<Text>, on_pick: impl Fn(String) + 'static) {
     show_with(at, entries, scale, dark, text, on_pick, Open::Plain);
 }
 
-pub fn show_above(at: (i32, i32), entries: Vec<Entry>, scale: f32, dark: bool, text: Arc<Text>, on_pick: impl Fn(String) + 'static) {
-    show_with(at, entries, scale, dark, text, on_pick, Open::Above);
-}
-
 pub(crate) fn height(entries: &[Entry], text: &Text, scale: f32) -> i32 {
     layout(entries, text, scale).2 as i32
 }
 
-pub fn show_passive(at: (i32, i32), entries: Vec<Entry>, scale: f32, dark: bool, text: Arc<Text>, on_pick: impl Fn(String) + 'static) {
-    show_with(at, entries, scale, dark, text, on_pick, Open::Passive);
-}
-
-fn show_with(at: (i32, i32), entries: Vec<Entry>, scale: f32, dark: bool, text: Arc<Text>, on_pick: impl Fn(String) + 'static, how: Open) {
+pub(crate) fn show_with(at: (i32, i32), entries: Vec<Entry>, scale: f32, dark: bool, text: Arc<Text>, on_pick: impl Fn(String) + 'static, how: Open) {
     let passive = how == Open::Passive;
     if dismiss() {
         unsafe {
-            let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+            let _ = DwmFlush();
         }
     }
-    crate::settings::refresh_motion();
+    settings::refresh_motion();
     STATE.with(|c| {
         *c.borrow_mut() = Some(State { levels: Vec::new(), scale, dark, text, on_pick: Rc::new(on_pick), sub_due: None, passive, armed: false, origin: cursor() });
     });
@@ -273,121 +267,67 @@ pub fn is_open() -> bool {
     tls(&STATE, |c| c.try_borrow().is_ok_and(|g| g.is_some())).unwrap_or(false)
 }
 
-pub fn key(vk: u16) {
-    on_key(vk);
-}
-
-pub fn close() {
-    fade_out();
-}
-
 pub fn dismiss() -> bool {
     let fading = end_fade();
-    let Some(st) = take_state() else {
+    let Some(st) = take_tls(&STATE) else {
         return fading;
     };
     unsafe {
         let _ = ReleaseCapture();
     }
-    let shown = st.levels.iter().any(|l| !l.hwnd.is_invalid());
-    drop(st);
-    fading || shown
+    fading || st.levels.iter().any(|l| !l.hwnd.is_invalid())
 }
 
 fn end_fade() -> bool {
-    take_closing().is_some_and(|fade| end(&fade))
+    take_tls(&CLOSING).is_some_and(|fade| finish_fade_state(&fade))
 }
 
 pub fn finish_fade() -> bool {
-    let Some(fade) = take_closing() else {
+    let Some(fade) = take_tls(&CLOSING) else {
         return false;
     };
-    let until = Instant::now() + std::time::Duration::from_millis(CLOSE_MS as u64 + 200);
+    let until = Instant::now() + Duration::from_millis(CLOSE_MS as u64 + 200);
     while !fade.over.load(SeqCst) && Instant::now() < until {
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        thread::sleep(Duration::from_millis(2));
     }
-    end(&fade)
+    finish_fade_state(&fade)
 }
 
-fn snapshot(l: &Level) -> Option<Pixmap> {
-    if l.bits.is_null() {
-        return None;
-    }
-    let n = (l.size.0 * l.size.1) as usize * 4;
-    let src = unsafe { std::slice::from_raw_parts(l.bits as *const u8, n) };
-    let mut data = vec![0u8; n];
-    rgba_to_bgra(&mut data, src);
-    Pixmap::from_vec(data, IntSize::from_wh(l.size.0 as u32, l.size.1 as u32)?)
-}
-
-fn fade_out() {
-    let Some((fade, root)) = hold_fade() else {
-        return;
-    };
-    play_close(fade, root);
-}
-
-fn hold_fade() -> Option<(Arc<Fade>, HWND)> {
-    let st = take_state()?;
+pub fn close() {
+    let Some(st) = take_tls(&STATE) else { return };
     unsafe {
         let _ = ReleaseCapture();
     }
-    let State { levels, scale, .. } = st;
-    let rooted = levels.first().is_some_and(|l| !l.hwnd.is_invalid());
-    if !crate::settings::animations_on() || !rooted {
-        drop(levels);
-        return None;
+    let mut levels = st.levels;
+    if !settings::animations_on() || !levels.first().is_some_and(|l| !l.hwnd.is_invalid()) {
+        return;
     }
-    let mut levels = levels;
     for l in &mut levels {
-        l.base = snapshot(l);
+        l.base = l.dib.snapshot();
     }
     if levels.iter().any(|l| l.base.is_none()) {
-        drop(levels);
-        return None;
+        return;
     }
-    if let Some(older) = take_closing() {
-        end(&older);
-    }
+    let _ = end_fade();
     let root = levels[0].hwnd;
     for l in &levels {
         unsafe {
-            let ex = GetWindowLongPtrW(l.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(l.hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as isize);
+            SetWindowLongPtrW(l.hwnd, GWL_EXSTYLE, GetWindowLongPtrW(l.hwnd, GWL_EXSTYLE) | WS_EX_TRANSPARENT.0 as isize);
         }
     }
-    let fade = Arc::new(Fade { closing: Mutex::new(Some(Closing { levels, born: Instant::now(), scale })), over: AtomicBool::new(false) });
+    let fade = Arc::new(Fade { closing: Mutex::new(Some(Closing { levels, born: Instant::now(), scale: st.scale })), over: AtomicBool::new(false) });
     let held = fade.clone();
     if tls(&CLOSING, |c| c.try_borrow_mut().map(|mut g| *g = Some(held)).is_ok()) != Some(true) {
-        end(&fade);
-        return None;
+        finish_fade_state(&fade);
+        return;
     }
-    Some((fade, root))
-}
-
-fn play_close(fade: Arc<Fade>, root: HWND) {
     let me = root.0 as isize;
-    if std::thread::Builder::new().name("menu-fold".into()).spawn(move || run_close(&fade, me)).is_err() {
+    if thread::Builder::new().name("menu-fold".into()).spawn(move || run_close(&fade, me)).is_err() {
         let _ = end_fade();
     }
 }
 
 fn run_close(fade: &Fade, root: isize) {
-    let mut last = None;
-    run_close_with(fade, root, |l, place| push_fold_frame(l.hwnd, l.dc, place), || crate::settings::wait_frame(&mut last));
-}
-
-fn push_fold_frame(hwnd: HWND, dc: HDC, place: (POINT, SIZE)) -> bool {
-    let mut rc = RECT::default();
-    let there = unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() && rect_is(&rc, place);
-    (there && push(hwnd, dc, 255, Some(place))) || push(hwnd, dc, 255, None)
-}
-
-fn rect_is(rc: &RECT, place: (POINT, SIZE)) -> bool {
-    rc.left == place.0.x && rc.top == place.0.y && rc.right - rc.left == place.1.cx && rc.bottom - rc.top == place.1.cy
-}
-
-fn run_close_with(fade: &Fade, root: isize, mut show: impl FnMut(&Level, (POINT, SIZE)) -> bool, mut wait: impl FnMut()) {
     struct Over<'a>(&'a Fade, isize);
     impl Drop for Over<'_> {
         fn drop(&mut self) {
@@ -396,135 +336,129 @@ fn run_close_with(fade: &Fade, root: isize, mut show: impl FnMut(&Level, (POINT,
         }
     }
     let _over = Over(fade, root);
+    let mut last = None;
     let mut failed = 0;
     loop {
-        match close_step(fade, &mut show) {
-            Step::Playing => failed = 0,
-            Step::Failed => {
-                failed += 1;
-                if failed >= FOLD_FAIL_LIMIT {
-                    break;
+        let done = {
+            let g = par::lock(&fade.closing);
+            let Some(cl) = g.as_ref() else { break };
+            let t = (cl.born.elapsed().as_secs_f32() * 1000.0 / CLOSE_MS).clamp(0.0, 1.0);
+            let mut shown = true;
+            for l in &cl.levels {
+                if let Some(frame) = l.base.as_ref().and_then(|b| close_frame(b, t, l.from_bottom, cl.scale)) {
+                    l.dib.blit(&frame);
+                    let place = place_of(l, cl.scale);
+                    let mut rc = RECT::default();
+                    let there = unsafe { GetWindowRect(l.hwnd, &mut rc) }.is_ok() && rc.left == place.0.x && rc.top == place.0.y && rc.right - rc.left == place.1.cx && rc.bottom - rc.top == place.1.cy;
+                    shown &= (there && push(l.hwnd, l.dib.dc, 255, Some(place))) || push(l.hwnd, l.dib.dc, 255, None);
                 }
             }
-            Step::Over | Step::Gone => break,
-        }
-        wait();
-    }
-}
-
-enum Step {
-    Playing,
-    Failed,
-    Over,
-    Gone,
-}
-
-fn close_step(fade: &Fade, mut show: impl FnMut(&Level, (POINT, SIZE)) -> bool) -> Step {
-    let g = fade.closing.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(cl) = g.as_ref() else {
-        return Step::Gone;
-    };
-    let t = (cl.born.elapsed().as_secs_f32() * 1000.0 / CLOSE_MS).clamp(0.0, 1.0);
-    let mut shown = true;
-    for l in &cl.levels {
-        let Some(base) = l.base.as_ref() else {
-            continue;
+            failed = if shown { 0 } else { failed + 1 };
+            t >= 1.0 || failed >= FOLD_FAIL_LIMIT
         };
-        if let Some(frame) = close_frame(base, t, l.from_bottom, cl.scale) {
-            copy_to_dib(l, &frame);
-            shown &= show(l, place_of(l, cl.scale));
+        if done {
+            break;
         }
-    }
-    if t >= 1.0 {
-        Step::Over
-    } else if shown {
-        Step::Playing
-    } else {
-        Step::Failed
+        settings::wait_frame(&mut last);
     }
 }
 
-fn step_close() -> bool {
-    let fade = tls(&CLOSING, |c| c.try_borrow().ok().and_then(|g| g.clone())).flatten();
-    let Some(fade) = fade else { return true };
-    if !fade.over.load(SeqCst) {
-        return false;
-    }
-    let _ = take_closing();
-    end(&fade);
-    true
-}
-
-struct Ticker {
+pub(crate) struct FramePacer {
     hwnd: isize,
     stop: AtomicBool,
     waiting: AtomicBool,
 }
 
+impl Drop for FramePacer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl FramePacer {
+    pub(crate) fn start(name: &str, hwnd: HWND, msg: u32, wparam: usize, limit: Option<Duration>) -> Option<Arc<Self>> {
+        let p = Arc::new(Self { hwnd: hwnd.0 as isize, stop: AtomicBool::new(false), waiting: AtomicBool::new(false) });
+        let t = p.clone();
+        thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let until = limit.map(|d| Instant::now() + d);
+                let hwnd = HWND(t.hwnd as *mut c_void);
+                let mut last = None;
+                while !t.stop.load(SeqCst) && until.is_none_or(|u| Instant::now() < u) {
+                    settings::wait_frame(&mut last);
+                    if t.stop.load(SeqCst) || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                        return t.stop();
+                    }
+                    if !t.waiting.swap(true, SeqCst) && unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(0)) }.is_err() {
+                        t.ack();
+                    }
+                }
+                if !t.stop.load(SeqCst) && unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                    let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(0)) };
+                }
+                t.stop();
+            })
+            .ok()?;
+        Some(p)
+    }
+
+    pub(crate) fn ack(&self) {
+        self.waiting.store(false, SeqCst);
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, SeqCst);
+    }
+}
+
 thread_local! {
-    static TICKERS: RefCell<Option<Arc<Ticker>>> = const { RefCell::new(None) };
+    static TICKERS: RefCell<Option<Arc<FramePacer>>> = const { RefCell::new(None) };
 }
 
 fn start_frames(hwnd: HWND) {
     let me = hwnd.0 as isize;
-    let started = tls(&TICKERS, |c| {
-        let mut g = c.try_borrow_mut().ok()?;
-        if let Some(old) = &*g {
-            if old.hwnd == me && !old.stop.load(SeqCst) {
-                return None;
-            }
-            old.stop.store(true, SeqCst);
-        }
-        let t = Arc::new(Ticker { hwnd: me, stop: AtomicBool::new(false), waiting: AtomicBool::new(false) });
-        *g = Some(t.clone());
-        Some(t)
+    let keep = tls(&TICKERS, |c| {
+        c.try_borrow().ok().and_then(|g| g.as_ref().filter(|p| p.hwnd == me && !p.stop.load(SeqCst)).cloned())
     })
     .flatten();
-    let Some(t) = started else { return };
-    let thread = std::thread::Builder::new().name("menu-frames".into()).spawn(move || tick(&t));
-    if thread.is_err() {
+    if keep.is_some() {
+        return;
+    }
+    if let Some(pacer) = FramePacer::start("menu-frames", hwnd, WM_FRAME, OPEN_FRAMES, None) {
+        let _ = tls(&TICKERS, |c| {
+            if let Ok(mut g) = c.try_borrow_mut()
+                && let Some(old) = g.replace(pacer)
+            {
+                old.stop();
+            }
+        });
+    } else {
         unsafe {
             SetTimer(Some(hwnd), FRAME_TIMER, USER_TIMER_MINIMUM, None);
         }
     }
 }
 
-fn tick(t: &Ticker) {
-    let mut last = None;
-    while !t.stop.load(SeqCst) {
-        crate::settings::wait_frame(&mut last);
-        let hwnd = HWND(t.hwnd as *mut c_void);
-        if t.stop.load(SeqCst) || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
-            break;
-        }
-        if t.waiting.swap(true, SeqCst) {
-            continue;
-        }
-        if unsafe { PostMessageW(Some(hwnd), WM_FRAME, WPARAM(OPEN_FRAMES), LPARAM(0)) }.is_err() {
-            t.waiting.store(false, SeqCst);
-        }
-    }
-    t.stop.store(true, SeqCst);
-}
-
 fn on_frame(hwnd: HWND, kind: usize) {
     match kind {
         OPEN_FRAMES => {
-            let ticker = tls(&TICKERS, |c| c.try_borrow().ok().and_then(|g| g.clone())).flatten();
+            let pacer = tls(&TICKERS, |c| c.try_borrow().ok().and_then(|g| g.clone())).flatten();
             let done = step();
-            if let Some(t) = &ticker {
-                t.waiting.store(false, SeqCst);
+            if let Some(p) = &pacer {
+                p.ack();
             }
             if done {
-                let old = tls(&TICKERS, |c| c.try_borrow_mut().ok().and_then(|mut g| g.take())).flatten();
-                if let Some(t) = old {
-                    t.stop.store(true, SeqCst);
+                if let Some(old) = tls(&TICKERS, |c| c.try_borrow_mut().ok().and_then(|mut g| g.take())).flatten() {
+                    old.stop();
                 }
                 let _ = unsafe { KillTimer(Some(hwnd), FRAME_TIMER) };
             }
         }
         CLOSE_FRAMES => {
-            step_close();
+            if let Some(fade) = take_tls(&CLOSING).filter(|f| f.over.load(SeqCst)) {
+                finish_fade_state(&fade);
+            }
         }
         _ => {}
     }
@@ -532,11 +466,7 @@ fn on_frame(hwnd: HWND, kind: usize) {
 
 impl Drop for Level {
     fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-            let _ = DeleteDC(self.dc);
-            let _ = DeleteObject(HGDIOBJ(self.bmp.0));
-        }
+        destroy_window(self.hwnd);
     }
 }
 
@@ -546,22 +476,16 @@ fn layout(entries: &[Entry], text: &Text, s: f32) -> (Vec<(f32, f32)>, f32, f32)
     let mut rows = Vec::with_capacity(entries.len());
     let (mut label_w, mut hint_w) = (0.0f32, 0.0f32);
     for e in entries {
+        let rh = if matches!(e, Entry::Sep) { SEP_H * s } else { ITEM_H * s };
+        rows.push((y, rh));
+        y += rh;
         match e {
-            Entry::Sep => {
-                rows.push((y, SEP_H * s));
-                y += SEP_H * s;
-            }
+            Entry::Sep => {}
             Entry::Item { label, hint, .. } => {
-                rows.push((y, ITEM_H * s));
-                y += ITEM_H * s;
                 label_w = label_w.max(text.measure(label, px));
                 hint_w = hint_w.max(text.measure(hint, px));
             }
-            Entry::Sub { label, .. } => {
-                rows.push((y, ITEM_H * s));
-                y += ITEM_H * s;
-                label_w = label_w.max(text.measure(label, px));
-            }
+            Entry::Sub { label, .. } => label_w = label_w.max(text.measure(label, px)),
         }
     }
     let h = y + PAD * s;
@@ -570,29 +494,8 @@ fn layout(entries: &[Entry], text: &Text, s: f32) -> (Vec<(f32, f32)>, f32, f32)
     (rows, w.ceil(), h.ceil())
 }
 
-fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
-    crate::toolbar::rrect(x, y, w, h, r)
-}
-
-pub(crate) fn paint(c: [u8; 3], a: u8) -> Paint<'static> {
-    let mut p = Paint::default();
-    p.set_color_rgba8(c[0], c[1], c[2], a);
-    p.anti_alias = true;
-    p
-}
-
 pub(crate) fn gradient(y0: f32, y1: f32, stops: &[(f32, [u8; 4])]) -> Paint<'static> {
-    let mut p = Paint { anti_alias: true, ..Default::default() };
-    if let Some(g) = LinearGradient::new(
-        Point::from_xy(0.0, y0),
-        Point::from_xy(0.0, y1),
-        stops.iter().map(|(t, c)| GradientStop::new(*t, Color::from_rgba8(c[0], c[1], c[2], c[3]))).collect(),
-        SpreadMode::Pad,
-        Transform::identity(),
-    ) {
-        p.shader = g;
-    }
-    p
+    gradient_paint(Point::from_xy(0.0, y0), Point::from_xy(0.0, y1), stops)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -601,101 +504,78 @@ pub(crate) fn paint_glass(pix: &mut Pixmap, m: f32, bw: f32, bh: f32, radius: f3
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_glass_veiled(pix: &mut Pixmap, m: f32, bw: f32, bh: f32, radius: f32, s: f32, backdrop: Option<&Pixmap>, dark: bool, veil: u8) -> Option<()> {
-    let id = Transform::identity();
+pub(crate) fn paint_glass_veiled(
+    pix: &mut Pixmap, m: f32, bw: f32, bh: f32, radius: f32, s: f32, backdrop: Option<&Pixmap>, dark: bool, veil: u8,
+) -> Option<()> {
     let c = pal(dark);
-    let body = crate::toolbar::frame(m, m, bw, bh, radius)?;
+    let body = frame(m, m, bw, bh, radius)?;
     let clear = Paint { blend_mode: BlendMode::Clear, ..Default::default() };
-    pix.fill_path(&body, &clear, FillRule::Winding, id, None);
+    pix.fill_p(&body, &clear);
     let tint: [(f32, [u8; 4]); 2] = if let Some(bd) = backdrop {
-        let p = Paint { shader: Pattern::new(bd.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, 1.0, Transform::from_translate(m, m)), anti_alias: true, ..Default::default() };
-        pix.fill_path(&body, &p, FillRule::Winding, id, None);
+        let pat = Pattern::new(bd.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, 1.0, Transform::from_translate(m, m));
+        pix.fill_p(&body, &Paint { shader: pat, anti_alias: true, ..Default::default() });
         if veil > 0 {
-            pix.fill_path(&body, &paint([c.solid[1][0], c.solid[1][1], c.solid[1][2]], veil), FillRule::Winding, id, None);
+            pix.fill_p(&body, &paint([c.solid[1][0], c.solid[1][1], c.solid[1][2]], veil));
         }
         [(0.0, c.tint[0]), (1.0, c.tint[1])]
     } else {
         [(0.0, c.solid[0]), (1.0, c.solid[1])]
     };
-    pix.fill_path(&body, &gradient(m, m + bh, &tint), FillRule::Winding, id, None);
-    pix.fill_path(&body, &gradient(m, m + bh * 0.45, &[(0.0, [255, 255, 255, c.sheen]), (1.0, [255, 255, 255, 0])]), FillRule::Winding, id, None);
-    let edge = Stroke { width: s.max(1.0), ..Default::default() };
-    pix.stroke_path(&body, &gradient(m, m + bh, &[(0.0, c.edge[0]), (0.5, c.edge[1]), (1.0, c.edge[2])]), &edge, id, None);
+    pix.fill_p(&body, &gradient(m, m + bh, &tint));
+    let sheen = [(0.0, [255, 255, 255, c.sheen]), (1.0, [255, 255, 255, 0])];
+    pix.fill_p(&body, &gradient(m, m + bh * 0.45, &sheen));
+    pix.stroke_p(&body, &gradient(m, m + bh, &[(0.0, c.edge[0]), (0.5, c.edge[1]), (1.0, c.edge[2])]), s.max(1.0));
     Some(())
 }
 
 fn draw(l: &Level, text: &Text, s: f32, dark: bool) -> Option<Pixmap> {
-    let id = Transform::identity();
     let c = pal(dark);
     let m = MARGIN * s;
     let (bw, bh) = (l.body[2] as f32, l.body[3] as f32);
-    let mut pix = Pixmap::new(l.size.0 as u32, l.size.1 as u32)?;
+    let mut pix = Pixmap::new(l.dib.size.0 as u32, l.dib.size.1 as u32)?;
     paint_glass(&mut pix, m, bw, bh, RADIUS * s, s, l.backdrop.as_ref(), dark)?;
 
     let px = TEXT_PX * s;
     let line_h = text.line_height(px);
+    let text_x = m + (PAD + 34.0) * s;
     for (i, (e, &(ry, rh))) in l.entries.iter().zip(&l.rows).enumerate() {
-        let y = m + ry;
+        let (y, ty) = (m + ry, m + ry + (rh - line_h) / 2.0);
+        if matches!(e, Entry::Sep) {
+            let inset = (PAD + 8.0) * s;
+            pix.fill_box([m + inset, y + (rh / 2.0).floor(), bw - 2.0 * inset, 1.0], &paint4(c.sep));
+            continue;
+        }
+        if l.hover == Some(i) && e.selectable() {
+            let inset = (PAD - 1.0) * s;
+            pix.fill_opt(rrect(m + inset, y, bw - 2.0 * inset, rh, 8.0 * s), &paint4(c.hover));
+        }
         match e {
-            Entry::Sep => {
-                if let Some(r) = tiny_skia::Rect::from_xywh(m + (PAD + 8.0) * s, y + (rh / 2.0).floor(), bw - 2.0 * (PAD + 8.0) * s, 1.0) {
-                    pix.fill_rect(r, &paint([c.sep[0], c.sep[1], c.sep[2]], c.sep[3]), id, None);
-                }
-            }
             Entry::Item { label, hint, checked, enabled, .. } => {
-                if l.hover == Some(i)
-                    && *enabled
-                    && let Some(p) = rrect(m + (PAD - 1.0) * s, y, bw - 2.0 * (PAD - 1.0) * s, rh, 8.0 * s)
-                {
-                    pix.fill_path(&p, &paint([c.hover[0], c.hover[1], c.hover[2]], c.hover[3]), FillRule::Winding, id, None);
-                }
-                let ink = if *enabled { c.ink } else { c.dim };
-                text.draw(&mut pix, label, m + (PAD + 34.0) * s, y + (rh - line_h) / 2.0, px, ink);
+                text.draw(&mut pix, label, text_x, ty, px, if *enabled { c.ink } else { c.dim });
                 if !hint.is_empty() {
-                    let hw = text.measure(hint, px);
-                    text.draw(&mut pix, hint, m + bw - (PAD + 16.0) * s - hw, y + (rh - line_h) / 2.0, px, if *enabled { c.hint } else { c.dim });
+                    let hx = m + bw - (PAD + 16.0) * s - text.measure(hint, px);
+                    text.draw(&mut pix, hint, hx, ty, px, if *enabled { c.hint } else { c.dim });
                 }
                 if *checked {
                     let (cx, cy) = (m + (PAD + 17.0) * s, y + rh / 2.0);
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(cx - 4.5 * s, cy + 0.2 * s);
-                    pb.line_to(cx - 1.3 * s, cy + 3.6 * s);
-                    pb.line_to(cx + 4.8 * s, cy - 3.6 * s);
-                    if let Some(p) = pb.finish() {
-                        let st = Stroke { width: 1.9 * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
-                        pix.stroke_path(&p, &paint(c.tick, if *enabled { 255 } else { 120 }), &st, id, None);
-                    }
+                    let pts = [(cx - 4.5 * s, cy + 0.2 * s), (cx - 1.3 * s, cy + 3.6 * s), (cx + 4.8 * s, cy - 3.6 * s)];
+                    let col = paint(c.tick, if *enabled { 255 } else { 120 });
+                    pix.stroke_opt(polyline(&pts, false), &col, &round_stroke(1.9 * s));
                 }
             }
             Entry::Sub { label, .. } => {
-                if l.hover == Some(i)
-                    && let Some(p) = rrect(m + (PAD - 1.0) * s, y, bw - 2.0 * (PAD - 1.0) * s, rh, 8.0 * s)
-                {
-                    pix.fill_path(&p, &paint([c.hover[0], c.hover[1], c.hover[2]], c.hover[3]), FillRule::Winding, id, None);
-                }
-                text.draw(&mut pix, label, m + (PAD + 34.0) * s, y + (rh - line_h) / 2.0, px, c.ink);
+                text.draw(&mut pix, label, text_x, ty, px, c.ink);
                 let (cx, cy) = (m + bw - (PAD + 17.0) * s, y + rh / 2.0);
-                let mut pb = PathBuilder::new();
-                pb.move_to(cx - 2.2 * s, cy - 4.2 * s);
-                pb.line_to(cx + 2.2 * s, cy);
-                pb.line_to(cx - 2.2 * s, cy + 4.2 * s);
-                if let Some(p) = pb.finish() {
-                    let st = Stroke { width: 1.6 * s, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
-                    pix.stroke_path(&p, &paint([c.arrow[0], c.arrow[1], c.arrow[2]], c.arrow[3]), &st, id, None);
-                }
+                let pts = [(cx - 2.2 * s, cy - 4.2 * s), (cx + 2.2 * s, cy), (cx - 2.2 * s, cy + 4.2 * s)];
+                pix.stroke_opt(polyline(&pts, false), &paint4(c.arrow), &round_stroke(1.6 * s));
             }
+            Entry::Sep => {}
         }
     }
     Some(pix)
 }
 
-fn copy_to_dib(l: &Level, pix: &Pixmap) {
-    let n = ((l.size.0 * l.size.1) as usize * 4).min(pix.data().len());
-    let dst = unsafe { std::slice::from_raw_parts_mut(l.bits as *mut u8, n) };
-    rgba_to_bgra(dst, pix.data());
-}
-
-pub(crate) fn rgba_to_bgra(dst: &mut [u8], src: &[u8]) {
+fn rgba_to_bgra(dst: &mut [u8], src: &[u8]) {
     for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
         *d = [s[2], s[1], s[0], s[3]];
     }
@@ -703,11 +583,10 @@ pub(crate) fn rgba_to_bgra(dst: &mut [u8], src: &[u8]) {
 
 fn place_of(l: &Level, scale: f32) -> (POINT, SIZE) {
     let m = (MARGIN * scale).round() as i32;
-    (POINT { x: l.body[0] - m, y: l.body[1] - m }, SIZE { cx: l.size.0, cy: l.size.1 })
+    (POINT { x: l.body[0] - m, y: l.body[1] - m }, SIZE { cx: l.dib.size.0, cy: l.dib.size.1 })
 }
 
 pub(crate) fn compose(base: &Pixmap, t: f32, anchor: (f32, f32), s: f32) -> Option<Pixmap> {
-    use crate::settings::{EASE_OUT, EASE_PAGE, bezier};
     let e = bezier(EASE_PAGE, t.clamp(0.0, 1.0));
     let scale = 0.94 + 0.06 * e;
     let lift = -6.0 * s * (1.0 - e);
@@ -717,10 +596,9 @@ pub(crate) fn compose(base: &Pixmap, t: f32, anchor: (f32, f32), s: f32) -> Opti
     let mut out = Pixmap::new(w, h)?;
     let paint = tiny_skia::PixmapPaint { opacity, quality: FilterQuality::Bilinear, ..Default::default() };
     let row_len = w as usize * 4;
-    let per = (h as usize).div_ceil(crate::par::workers() * 2).max(1);
-    crate::par::bands(out.data_mut(), per * row_len, |i, band| {
-        let rows = (band.len() / row_len) as u32;
-        if let Some(mut part) = PixmapMut::from_bytes(band, w, rows) {
+    let per = (h as usize).div_ceil(par::workers() * 2).max(1);
+    par::bands(out.data_mut(), per * row_len, |i, band| {
+        if let Some(mut part) = PixmapMut::from_bytes(band, w, (band.len() / row_len) as u32) {
             part.draw_pixmap(0, 0, base.as_ref(), &paint, tf.post_translate(0.0, -((i * per) as f32)), None);
         }
     });
@@ -728,14 +606,9 @@ pub(crate) fn compose(base: &Pixmap, t: f32, anchor: (f32, f32), s: f32) -> Opti
 }
 
 pub(crate) fn unfold(base: &Pixmap, t: f32, anchor: (f32, f32), s: f32) -> Option<Pixmap> {
-    unfold_rows(base, t, anchor.1 > 0.0, s)
-}
-
-fn unfold_rows(base: &Pixmap, t: f32, from_bottom: bool, s: f32) -> Option<Pixmap> {
-    use crate::settings::bezier;
     let t = t.clamp(0.0, 1.0);
     let drop = DROP_PX * s;
-    shift_rows(base, from_bottom, |d| {
+    shift_rows(base, anchor.1 > 0.0, |d| {
         let p = (t * (1.0 + STAGGER) - STAGGER * d).clamp(0.0, 1.0);
         (bezier(EASE_FADE, p), drop * (1.0 - bezier(EASE_DROP, p)))
     })
@@ -771,7 +644,6 @@ fn shift_rows(base: &Pixmap, from_bottom: bool, row: impl Fn(f32) -> (f32, f32))
 }
 
 pub(crate) fn close_frame(base: &Pixmap, t: f32, from_bottom: bool, s: f32) -> Option<Pixmap> {
-    use crate::settings::bezier;
     let t = t.clamp(0.0, 1.0);
     let rise = CLOSE_RISE_PX * s;
     shift_rows(base, from_bottom, |d| {
@@ -780,29 +652,25 @@ pub(crate) fn close_frame(base: &Pixmap, t: f32, from_bottom: bool, s: f32) -> O
     })
 }
 
-fn render(i: usize) {
-    render_at(i, None);
-}
-
 fn render_at(i: usize, t0: Option<f32>) {
     let work = with(|st| {
         let scale = st.scale;
         let l = st.levels.get_mut(i)?;
         let pix = draw(l, &st.text, scale, st.dark)?;
-        let t = if crate::settings::animations_on() {
+        let t = if settings::animations_on() {
             t0.unwrap_or_else(|| l.born.elapsed().as_secs_f32() * 1000.0 / ANIM_MS)
         } else {
             1.0
         };
         if t < 1.0 {
-            let frame = unfold_rows(&pix, t, l.from_bottom, scale)?;
-            copy_to_dib(l, &frame);
+            let frame = unfold(&pix, t, (0.0, f32::from(l.from_bottom)), scale)?;
+            l.dib.blit(&frame);
             l.base = Some(pix);
         } else {
-            copy_to_dib(l, &pix);
+            l.dib.blit(&pix);
             l.base = None;
         }
-        Some((l.hwnd, l.dc, place_of(l, scale)))
+        Some((l.hwnd, l.dib.dc, place_of(l, scale)))
     })
     .flatten();
     if let Some((hwnd, dc, place)) = work {
@@ -810,16 +678,42 @@ fn render_at(i: usize, t0: Option<f32>) {
     }
 }
 
-pub(crate) fn push(hwnd: HWND, dc: HDC, alpha: u8, place: Option<(POINT, SIZE)>) -> bool {
+fn push(hwnd: HWND, dc: HDC, alpha: u8, place: Option<(POINT, SIZE)>) -> bool {
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+    let (pt, sz) = (place.as_ref().map(|p| &p.0 as *const POINT), place.as_ref().map(|p| &p.1 as *const SIZE));
     let src = POINT { x: 0, y: 0 };
-    unsafe {
-        let r = UpdateLayeredWindow(hwnd, None, place.as_ref().map(|p| &p.0 as *const POINT), place.as_ref().map(|p| &p.1 as *const SIZE), Some(dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
-        if r.is_err() {
-            return false;
+    unsafe { UpdateLayeredWindow(hwnd, None, pt, sz, Some(dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok() }
+}
+
+pub(crate) struct ScreenDc {
+    pub(crate) screen: HDC,
+    pub(crate) mem: HDC,
+}
+
+impl ScreenDc {
+    pub(crate) fn new() -> Result<Self, &'static str> {
+        unsafe {
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return Err("GetDC failed");
+            }
+            let mem = CreateCompatibleDC(Some(screen));
+            if mem.is_invalid() {
+                ReleaseDC(None, screen);
+                return Err("CreateCompatibleDC failed");
+            }
+            Ok(Self { screen, mem })
         }
     }
-    true
+}
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteDC(self.mem);
+            ReleaseDC(None, self.screen);
+        }
+    }
 }
 
 pub(crate) fn grab_backdrop(x: i32, y: i32, w: i32, h: i32, s: f32) -> Option<Pixmap> {
@@ -827,34 +721,25 @@ pub(crate) fn grab_backdrop(x: i32, y: i32, w: i32, h: i32, s: f32) -> Option<Pi
         return None;
     }
     let mut data = vec![0u8; w as usize * h as usize * 4];
+    let dc = ScreenDc::new().ok()?;
     unsafe {
-        let screen = GetDC(None);
-        if screen.is_invalid() {
-            return None;
-        }
-        let mem = CreateCompatibleDC(Some(screen));
-        if mem.is_invalid() {
-            ReleaseDC(None, screen);
-            return None;
-        }
         let mut ok = false;
-        if let Some((bmp, bits)) = make_dib(mem, w, h) {
-            let old = SelectObject(mem, HGDIOBJ(bmp.0));
-            if BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT).is_ok() {
+        if let Some((bmp, bits)) = make_dib(dc.mem, w, h) {
+            let old = SelectObject(dc.mem, HGDIOBJ(bmp.0));
+            if BitBlt(dc.mem, 0, 0, w, h, Some(dc.screen), x, y, SRCCOPY | CAPTUREBLT).is_ok() {
                 let _ = GdiFlush();
                 let n = data.len();
                 data.copy_from_slice(std::slice::from_raw_parts(bits as *const u8, n));
                 ok = true;
             }
-            SelectObject(mem, old);
+            SelectObject(dc.mem, old);
             let _ = DeleteObject(HGDIOBJ(bmp.0));
         }
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
         if !ok {
             return None;
         }
     }
+    drop(dc);
     glass_from_bgra(data, w, h, s)
 }
 
@@ -907,42 +792,148 @@ fn glass_from_bgra(mut data: Vec<u8>, w: i32, h: i32, s: f32) -> Option<Pixmap> 
         }
     });
     par::blur_rgba(&mut small, sw, sh, ((6.0 * s / F as f32).round() as usize).max(1));
-    par::rows(&mut data, wu * 4, |y, row| {
-        let fy = ((y as f32 + 0.5) / F as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
-        let (y0, ty) = (fy.floor() as usize, fy.fract());
-        let y1 = (y0 + 1).min(sh - 1);
-        for x in 0..wu {
-            let fx = ((x as f32 + 0.5) / F as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
-            let (x0, tx) = (fx.floor() as usize, fx.fract());
-            let x1 = (x0 + 1).min(sw - 1);
-            for k in 0..3 {
-                let at = |xx: usize, yy: usize| small[(yy * sw + xx) * 4 + k] as f32;
-                let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
-                let bottom = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
-                row[x * 4 + k] = (top * (1.0 - ty) + bottom * ty + 0.5) as u8;
-            }
-            row[x * 4 + 3] = 255;
-        }
-    });
-    Pixmap::from_vec(data, IntSize::from_wh(w as u32, h as u32)?)
+    let small = Pixmap::from_vec(small, IntSize::from_wh(sw as u32, sh as u32)?)?;
+    let mut out = Pixmap::from_vec(data, IntSize::from_wh(w as u32, h as u32)?)?;
+    let tr = Transform::from_scale(w as f32 / sw as f32, h as f32 / sh as f32);
+    let pat = Pattern::new(small.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, 1.0, tr);
+    if let Some(r) = Rect::from_xywh(0.0, 0.0, w as f32, h as f32) {
+        let p = Paint { shader: pat, blend_mode: BlendMode::Source, ..Default::default() };
+        out.fill_rect(r, &p, Transform::identity(), None);
+    }
+    Some(out)
 }
 
-fn register_class() -> Option<HINSTANCE> {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
+pub(crate) fn register_class(once: &Once, name: PCWSTR, proc: WNDPROC, cursor: Option<PCWSTR>, with_icon: bool) -> Option<HINSTANCE> {
     let hinst = unsafe { GetModuleHandleW(None) }.ok().map(|h| HINSTANCE(h.0))?;
-    ONCE.call_once(|| unsafe {
+    once.call_once(|| unsafe {
+        let icon = if with_icon { LoadIconW(Some(hinst), PCWSTR(ptr::without_provenance(1))).unwrap_or_default() } else { Default::default() };
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
+            lpfnWndProc: proc,
             hInstance: hinst,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: w!("SnippingMenu"),
+            hIcon: icon,
+            hIconSm: icon,
+            hCursor: cursor.and_then(|c| LoadCursorW(None, c).ok()).unwrap_or_default(),
+            lpszClassName: name,
             ..Default::default()
         };
         RegisterClassExW(&wc);
     });
     Some(hinst)
+}
+
+pub(crate) struct LayeredDib {
+    dc: HDC,
+    bmp: HBITMAP,
+    bits: *mut c_void,
+    pub(crate) size: (i32, i32),
+}
+
+impl Default for LayeredDib {
+    fn default() -> Self {
+        Self { dc: HDC::default(), bmp: HBITMAP::default(), bits: ptr::null_mut(), size: (0, 0) }
+    }
+}
+
+impl Drop for LayeredDib {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl LayeredDib {
+    fn clear(&mut self) {
+        unsafe {
+            if !self.dc.is_invalid() {
+                let _ = DeleteDC(self.dc);
+                self.dc = HDC::default();
+            }
+            if !self.bmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.bmp.0));
+                self.bmp = HBITMAP::default();
+            }
+        }
+        self.bits = ptr::null_mut();
+        self.size = (0, 0);
+    }
+
+    pub(crate) fn new(w: i32, h: i32) -> Option<Self> {
+        let mut d = Self::default();
+        d.resize(w, h)?;
+        Some(d)
+    }
+
+    pub(crate) fn resize(&mut self, w: i32, h: i32) -> Option<()> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        if self.size == (w, h) && !self.bits.is_null() {
+            return Some(());
+        }
+        self.clear();
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let Some((bmp, bits)) = make_dib(dc, w, h) else {
+                let _ = DeleteDC(dc);
+                return None;
+            };
+            SelectObject(dc, HGDIOBJ(bmp.0));
+            (self.dc, self.bmp, self.bits, self.size) = (dc, bmp, bits, (w, h));
+        }
+        Some(())
+    }
+
+    fn byte_len(&self) -> Option<usize> {
+        (!self.bits.is_null() && self.size.0 > 0 && self.size.1 > 0).then(|| self.size.0 as usize * self.size.1 as usize * 4)
+    }
+
+    pub(crate) fn blit(&self, pix: &Pixmap) -> bool {
+        let Some(n) = self.byte_len().map(|n| n.min(pix.data().len())) else {
+            return false;
+        };
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits as *mut u8, n) };
+        rgba_to_bgra(dst, &pix.data()[..n]);
+        true
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<Pixmap> {
+        let n = self.byte_len()?;
+        let src = unsafe { std::slice::from_raw_parts(self.bits as *const u8, n) };
+        let mut data = vec![0u8; n];
+        rgba_to_bgra(&mut data, src);
+        Pixmap::from_vec(data, IntSize::from_wh(self.size.0 as u32, self.size.1 as u32)?)
+    }
+
+    pub(crate) fn push(&self, hwnd: HWND, alpha: u8, place: Option<(POINT, SIZE)>) -> bool {
+        !self.bits.is_null() && push(hwnd, self.dc, alpha, place)
+    }
+
+    pub(crate) fn present(&self, hwnd: HWND, pix: &Pixmap, alpha: u8, place: Option<(POINT, SIZE)>) -> bool {
+        self.blit(pix) && self.push(hwnd, alpha, place)
+    }
+}
+
+pub(crate) fn make_layered_window(
+    ex: WINDOW_EX_STYLE, class: PCWSTR, title: PCWSTR, p: [i32; 4], hinst: HINSTANCE, w: i32, h: i32,
+) -> Option<(HWND, LayeredDib)> {
+    let hwnd = unsafe { CreateWindowExW(ex, class, title, WS_POPUP, p[0], p[1], p[2], p[3], None, None, Some(hinst), None) }.ok()?;
+    let mut dib = LayeredDib::default();
+    if dib.resize(w, h).is_none() {
+        destroy_window(hwnd);
+        return None;
+    }
+    Some((hwnd, dib))
+}
+
+pub(crate) fn destroy_window(hwnd: HWND) {
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 }
 
 pub(crate) fn work_area(p: POINT) -> [i32; 4] {
@@ -963,7 +954,7 @@ pub(crate) fn make_dib(dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, *mut c_void)
         bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
         ..Default::default()
     };
-    let mut bits: *mut c_void = std::ptr::null_mut();
+    let mut bits = ptr::null_mut();
     let bmp = unsafe { CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
     if bits.is_null() {
         unsafe {
@@ -978,18 +969,6 @@ pub(crate) fn signed(lp: LPARAM) -> (i32, i32) {
     (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32)
 }
 
-fn window_flags(root: bool, passive: bool) -> (windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE, windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) {
-    if root && !passive { (Default::default(), SW_SHOW) } else { (WS_EX_NOACTIVATE, SW_SHOWNOACTIVATE) }
-}
-
-fn place_level(at: (i32, i32), x_left: i32, size: (i32, i32), wa: [i32; 4], root: bool, above: bool) -> (i32, i32, bool) {
-    let (bw, bh) = size;
-    let x = if at.0 + bw > wa[2] { x_left - bw } else { at.0 }.clamp(wa[0], (wa[2] - bw).max(wa[0]));
-    let up = root && (above || at.1 + bh > wa[3]);
-    let y = if up { at.1 - bh } else { at.1 }.min(wa[3] - bh).max(wa[1]);
-    (x, y, up)
-}
-
 fn open_level(entries: Vec<Entry>, at: (i32, i32), x_left: i32, parent_row: Option<usize>, select_first: bool, above: bool) -> bool {
     let Some((text, s, passive)) = with(|st| (st.text.clone(), st.scale, st.passive)) else {
         return false;
@@ -997,87 +976,68 @@ fn open_level(entries: Vec<Entry>, at: (i32, i32), x_left: i32, parent_row: Opti
     let (rows, bw, bh) = layout(&entries, &text, s);
     let (bw, bh) = (bw as i32, bh as i32);
     let root = parent_row.is_none();
-    let (x, y, up) = place_level(at, x_left, (bw, bh), work_area(POINT { x: at.0, y: at.1 }), root, above);
+    let wa = work_area(POINT { x: at.0, y: at.1 });
+    let x = if at.0 + bw > wa[2] { x_left - bw } else { at.0 }.clamp(wa[0], (wa[2] - bw).max(wa[0]));
+    let up = root && (above || at.1 + bh > wa[3]);
+    let y = if up { at.1 - bh } else { at.1 }.min(wa[3] - bh).max(wa[1]);
     let m = (MARGIN * s).round() as i32;
     let (ww, wh) = (bw + 2 * m, bh + 2 * m);
 
-    let Some(hinst) = register_class() else {
+    static ONCE: Once = Once::new();
+    let Some(hinst) = register_class(&ONCE, w!("SnippingMenu"), Some(wndproc), Some(IDC_ARROW), false) else {
         return false;
     };
-    let (ex_activation, show_cmd) = window_flags(root, passive);
+    let (ex_activation, show_cmd) = if root && !passive { (Default::default(), SW_SHOW) } else { (WS_EX_NOACTIVATE, SW_SHOWNOACTIVATE) };
     let ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | ex_activation;
-    let Ok(hwnd) = (unsafe { CreateWindowExW(ex, w!("SnippingMenu"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None) }) else {
+    let Some((hwnd, dib)) = make_layered_window(ex, w!("SnippingMenu"), w!(""), [0; 4], hinst, ww, wh) else {
         return false;
     };
-    let dc = unsafe { CreateCompatibleDC(None) };
-    if dc.is_invalid() {
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
-        return false;
-    }
-    let Some((bmp, bits)) = make_dib(dc, ww, wh) else {
-        unsafe {
-            let _ = DeleteDC(dc);
-            let _ = DestroyWindow(hwnd);
-        }
-        return false;
-    };
-    unsafe {
-        SelectObject(dc, HGDIOBJ(bmp.0));
-    }
-    let first_hover = if select_first { entries.iter().position(Entry::selectable) } else { None };
+    let first_hover = select_first.then(|| entries.iter().position(Entry::selectable)).flatten();
     let level = Level {
         hwnd,
+        dib,
         entries,
         rows,
         body: [x, y, bw, bh],
         hover: first_hover,
         parent_row,
         backdrop: grab_backdrop(x, y, bw, bh, s),
-        dc,
-        bmp,
-        bits,
-        size: (ww, wh),
         born: Instant::now(),
         from_bottom: up,
         base: None,
     };
-    let idx = with(|st| {
+    let Some(idx) = with(|st| {
         st.levels.push(level);
         st.levels.len() - 1
-    });
-    let Some(idx) = idx else {
+    }) else {
         return false;
     };
     render_at(idx, Some(0.0));
     unsafe {
         let _ = ShowWindow(hwnd, show_cmd);
     }
-    let timer_on = with(|st| {
+    if let Some(first) = with(|st| {
         let l = st.levels.get_mut(idx)?;
         l.born = Instant::now();
         l.base.as_ref()?;
         Some(st.levels[0].hwnd)
     })
-    .flatten();
-    if let Some(first) = timer_on {
+    .flatten()
+    {
         start_frames(first);
     }
     true
 }
 
 fn open_sub(li: usize, row: usize, select_first: bool) {
-    let info = with(|st| {
+    let Some((items, body, ry, s)) = with(|st| {
         let l = st.levels.get(li)?;
-        let Some(Entry::Sub { items, .. }) = l.entries.get(row) else {
+        let Entry::Sub { items, .. } = l.entries.get(row)? else {
             return None;
         };
-        let (ry, _) = l.rows[row];
-        Some((items.clone(), l.body, ry, st.scale))
+        Some((items.clone(), l.body, l.rows[row].0, st.scale))
     })
-    .flatten();
-    let Some((items, body, ry, s)) = info else {
+    .flatten() else {
         return;
     };
     arm_sub(None);
@@ -1095,7 +1055,7 @@ fn wanted_sub(st: &State, p: POINT) -> Option<(usize, usize)> {
 }
 
 fn arm_sub(want: Option<(usize, usize)>) {
-    let Some((first, was)) = with(|st| (st.levels.first().map(|l| l.hwnd), std::mem::replace(&mut st.sub_due, want))) else {
+    let Some((first, was)) = with(|st| (st.levels.first().map(|l| l.hwnd), replace(&mut st.sub_due, want))) else {
         return;
     };
     let Some(first) = first.filter(|_| was != want) else {
@@ -1107,21 +1067,6 @@ fn arm_sub(want: Option<(usize, usize)>) {
         } else {
             let _ = KillTimer(Some(first), SUB_TIMER);
         }
-    }
-}
-
-fn on_sub_timer(hwnd: HWND) {
-    unsafe {
-        let _ = KillTimer(Some(hwnd), SUB_TIMER);
-    }
-    let p = cursor();
-    let want = with(|st| {
-        st.sub_due = None;
-        wanted_sub(st, p)
-    })
-    .flatten();
-    if let Some((li, row)) = want {
-        open_sub(li, row, false);
     }
 }
 
@@ -1142,7 +1087,7 @@ fn hit(st: &State, p: POINT) -> Option<(usize, Option<usize>)> {
     None
 }
 
-fn cursor() -> POINT {
+pub(crate) fn cursor() -> POINT {
     let mut p = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut p);
@@ -1150,85 +1095,21 @@ fn cursor() -> POINT {
     p
 }
 
-fn past_drag(from: POINT, to: POINT, limit: (i32, i32)) -> bool {
-    (to.x - from.x).abs() > limit.0 || (to.y - from.y).abs() > limit.1
-}
-
-fn drag_limit() -> (i32, i32) {
-    unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) }
-}
-
-fn on_mouse_move() {
-    let p = cursor();
-    let act = with(|st| {
-        st.armed |= past_drag(st.origin, p, drag_limit());
-        let (li, row) = hit(st, p)?;
-        let l = &mut st.levels[li];
-        let row = row.filter(|&r| l.entries[r].selectable());
-        let changed = l.hover != row;
-        l.hover = row;
-        let has_child = st.levels.get(li + 1).is_some_and(|c| c.parent_row == row);
-        Some((li, changed, has_child, wanted_sub(st, p)))
-    })
-    .flatten();
-    let Some((li, changed, has_child, want)) = act else {
-        return;
-    };
-    if !has_child {
-        close_from(li + 1);
-    }
-    if changed {
-        render(li);
-    }
-    arm_sub(want);
-}
-
-fn on_button_down(p: POINT, left: bool) {
-    let inside = with(|st| {
-        let inside = hit(st, p).is_some();
-        st.armed |= inside && left;
-        inside
-    });
-    if inside == Some(false) {
-        fade_out();
-    }
-}
-
 fn pick(id: String) {
     let cb = with(|st| st.on_pick.clone());
-    fade_out();
+    close();
     if let Some(cb) = cb {
         cb(id);
     }
 }
 
-fn on_button_up(p: POINT) {
-    let id = with(|st| {
-        if !st.armed {
-            return None;
-        }
-        let (li, Some(row)) = hit(st, p)? else {
-            return None;
-        };
-        match &st.levels[li].entries[row] {
-            Entry::Item { id, enabled: true, .. } => Some(id.clone()),
-            _ => None,
-        }
-    })
-    .flatten();
-    if let Some(id) = id {
-        pick(id);
-    }
-}
-
-fn on_key(vk: u16) {
+pub fn key(vk: u16) {
     enum Do {
         Pick(String),
         Render(usize),
         Open(usize, usize),
         CloseLast,
         Dismiss,
-        Nothing,
     }
     let what = with(|st| {
         let last = st.levels.len().checked_sub(1)?;
@@ -1244,51 +1125,32 @@ fn on_key(vk: u16) {
             }
             None
         };
-        Some(match vk {
-            v if v == VK_ESCAPE.0 => {
-                if last > 0 {
-                    Do::CloseLast
-                } else {
-                    Do::Dismiss
-                }
-            }
+        match vk {
+            v if v == VK_ESCAPE.0 => Some(if last > 0 { Do::CloseLast } else { Do::Dismiss }),
             v if v == VK_DOWN.0 || v == VK_UP.0 => {
-                let next = step(l.hover, if v == VK_DOWN.0 { 1 } else { -1 });
-                if next.is_some() {
-                    l.hover = next;
+                if let Some(next) = step(l.hover, if v == VK_DOWN.0 { 1 } else { -1 }) {
+                    l.hover = Some(next);
                 }
-                Do::Render(last)
+                Some(Do::Render(last))
             }
-            v if v == VK_LEFT.0 => {
-                if last > 0 {
-                    Do::CloseLast
-                } else {
-                    Do::Nothing
-                }
-            }
-            v if v == VK_RIGHT.0 => match l.hover {
-                Some(r) if matches!(l.entries[r], Entry::Sub { .. }) => Do::Open(last, r),
-                _ => Do::Nothing,
-            },
+            v if v == VK_LEFT.0 && last > 0 => Some(Do::CloseLast),
+            v if v == VK_RIGHT.0 => l.hover.filter(|&r| matches!(l.entries[r], Entry::Sub { .. })).map(|r| Do::Open(last, r)),
             v if v == VK_RETURN.0 || v == VK_SPACE.0 => match l.hover.map(|r| (r, &l.entries[r])) {
-                Some((_, Entry::Item { id, enabled: true, .. })) => Do::Pick(id.clone()),
-                Some((r, Entry::Sub { .. })) => Do::Open(last, r),
-                _ => Do::Nothing,
+                Some((_, Entry::Item { id, enabled: true, .. })) => Some(Do::Pick(id.clone())),
+                Some((r, Entry::Sub { .. })) => Some(Do::Open(last, r)),
+                _ => None,
             },
-            _ => Do::Nothing,
-        })
+            _ => None,
+        }
     })
     .flatten();
     match what {
         Some(Do::Pick(id)) => pick(id),
-        Some(Do::Render(i)) => render(i),
+        Some(Do::Render(i)) => render_at(i, None),
         Some(Do::Open(li, r)) => open_sub(li, r, true),
-        Some(Do::CloseLast) => {
-            let n = with(|st| st.levels.len()).unwrap_or(1);
-            close_from(n.saturating_sub(1));
-        }
-        Some(Do::Dismiss) => fade_out(),
-        Some(Do::Nothing) | None => {}
+        Some(Do::CloseLast) => close_from(with(|st| st.levels.len()).unwrap_or(1).saturating_sub(1)),
+        Some(Do::Dismiss) => close(),
+        None => {}
     }
 }
 
@@ -1304,16 +1166,15 @@ fn step() -> bool {
             let t = (l.born.elapsed().as_secs_f32() * 1000.0 / ANIM_MS).clamp(0.0, 1.0);
             let finished = t >= 1.0;
             if finished {
-                copy_to_dib(l, base);
-            } else if let Some(frame) = unfold_rows(base, t, l.from_bottom, scale) {
-                copy_to_dib(l, &frame);
-            }
-            ups.push((l.hwnd, l.dc, place_of(l, scale)));
-            if finished {
+                l.dib.blit(base);
                 l.base = None;
             } else {
+                if let Some(frame) = unfold(base, t, (0.0, f32::from(l.from_bottom)), scale) {
+                    l.dib.blit(&frame);
+                }
                 done = false;
             }
+            ups.push((l.hwnd, l.dib.dc, place_of(l, scale)));
         }
         (ups, done)
     })
@@ -1325,22 +1186,82 @@ fn step() -> bool {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(hwnd, msg, wparam, lparam))).unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+    catch_wndproc(hwnd, msg, wparam, lparam, || handle(hwnd, msg, wparam, lparam))
 }
 
 fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_MOUSEMOVE => on_mouse_move(),
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => on_button_down(cursor(), msg == WM_LBUTTONDOWN),
-        WM_LBUTTONUP => on_button_up(cursor()),
-        WM_KEYDOWN => on_key(wparam.0 as u16),
+        WM_MOUSEMOVE => {
+            let p = cursor();
+            if let Some((li, changed, has_child, want)) = with(|st| {
+                let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+                st.armed |= (p.x - st.origin.x).abs() > cx || (p.y - st.origin.y).abs() > cy;
+                let (li, row) = hit(st, p)?;
+                let l = &mut st.levels[li];
+                let row = row.filter(|&r| l.entries[r].selectable());
+                let changed = replace(&mut l.hover, row) != row;
+                let has_child = st.levels.get(li + 1).is_some_and(|c| c.parent_row == row);
+                Some((li, changed, has_child, wanted_sub(st, p)))
+            })
+            .flatten()
+            {
+                if !has_child {
+                    close_from(li + 1);
+                }
+                if changed {
+                    render_at(li, None);
+                }
+                arm_sub(want);
+            }
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let p = cursor();
+            if with(|st| {
+                let inside = hit(st, p).is_some();
+                st.armed |= inside && msg == WM_LBUTTONDOWN;
+                inside
+            }) == Some(false)
+            {
+                close();
+            }
+        }
+        WM_LBUTTONUP => {
+            let p = cursor();
+            if let Some(id) = with(|st| {
+                let (li, Some(row)) = st.armed.then(|| hit(st, p)).flatten()? else {
+                    return None;
+                };
+                match &st.levels[li].entries[row] {
+                    Entry::Item { id, enabled: true, .. } => Some(id.clone()),
+                    _ => None,
+                }
+            })
+            .flatten()
+            {
+                pick(id);
+            }
+        }
+        WM_KEYDOWN => key(wparam.0 as u16),
         WM_FRAME if wparam.0 <= CLOSE_FRAMES => on_frame(hwnd, wparam.0),
         WM_TIMER if wparam.0 == FRAME_TIMER => on_frame(hwnd, OPEN_FRAMES),
-        WM_TIMER if wparam.0 == SUB_TIMER => on_sub_timer(hwnd),
-        WM_ACTIVATE if wparam.0 & 0xFFFF == 0 => fade_out(),
+        WM_TIMER if wparam.0 == SUB_TIMER => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), SUB_TIMER);
+            }
+            let p = cursor();
+            if let Some((li, row)) = with(|st| {
+                st.sub_due = None;
+                wanted_sub(st, p)
+            })
+            .flatten()
+            {
+                open_sub(li, row, false);
+            }
+        }
+        WM_ACTIVATE if wparam.0 & 0xFFFF == 0 => close(),
         WM_CAPTURECHANGED if HWND(lparam.0 as *mut c_void) != hwnd => {
             if with(|st| st.levels.first().is_some_and(|l| l.hwnd == hwnd)) == Some(true) {
-                fade_out();
+                close();
             }
         }
         WM_ERASEBKGND => return LRESULT(1),

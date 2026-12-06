@@ -68,13 +68,21 @@ fn over(dst: vec3<f32>, src: vec4<f32>) -> vec3<f32> {
     return src.rgb + dst * (1.0 - src.a);
 }
 
+const GLASS_TAPS: array<vec2<f32>, 24> = array<vec2<f32>, 24>(
+    vec2(0.05230433, 0.13452729), vec2(-0.22419574, -0.11061767), vec2(0.30988528, -0.09020963), vec2(-0.19826437, 0.32638103),
+    vec2(-0.08421804, -0.42474383), vec2(0.38584524, 0.28335510), vec2(-0.51737294, 0.05620121), vec2(0.36901175, -0.41991705),
+    vec2(0.01229830, 0.59499195), vec2(-0.43448299, -0.45503611), vec2(0.65995953, 0.04419757), vec2(-0.54052398, 0.43243553),
+    vec2(0.11099160, -0.71310182), vec2(0.41553812, 0.62436213), vec2(-0.75464246, -0.18622949), vec2(0.70537951, -0.38506244),
+    vec2(-0.26827540, 0.78455612), vec2(-0.34205917, -0.78240795), vec2(0.80272961, 0.35561004), vec2(-0.85431263, 0.28748900),
+    vec2(0.44678066, -0.80904494), vec2(0.22229117, 0.92001085), vec2(-0.80342593, -0.54037651), vec2(0.97848549, -0.14742053),
+);
+
 fn blurred_backdrop(p: vec2<f32>) -> vec3<f32> {
     var acc = vec3(0.0);
+    let radius = u.glass_extra.y;
+    let hi = u.screen - vec2(1.0);
     for (var i = 0; i < 24; i++) {
-        let fi = f32(i) + 0.5;
-        let r = u.glass_extra.y * sqrt(fi / 24.0);
-        let a = fi * 2.399963;
-        let q = clamp(p + vec2(cos(a), sin(a)) * r, vec2(0.0), u.screen - vec2(1.0));
+        let q = clamp(p + GLASS_TAPS[i] * radius, vec2(0.0), hi);
         let c = textureSampleLevel(tex, samp, q / u.screen, 0.0).rgb;
         let inside = u.has_sel > 0.5 && q.x >= u.sel.x && q.x < u.sel.z && q.y >= u.sel.y && q.y < u.sel.w;
         acc += c * select(0.45, 1.0, inside);
@@ -137,13 +145,19 @@ fn fs(in: VO) -> @location(0) vec4<f32> {
         let pd = box_dist(px, u.pill.xy, u.pill.zw, u.extra.x);
         let cover = clamp(0.5 - pd, 0.0, 1.0);
         if (cover > 0.0) {
-            col = mix(col, glass_color(px), cover);
-        }
-        col = mix(col, vec3(1.0), clamp(1.0 - abs(pd + 0.5), 0.0, 1.0) * 0.22);
-        let tp = px - u.txt.xy;
-        if (tp.x >= 0.0 && tp.y >= 0.0 && tp.x < u.txt.z && tp.y < u.txt.w) {
-            let a = textureLoad(label, vec2<i32>(tp), 0).r;
-            col = mix(col, select(vec3(0.94, 0.95, 0.98), vec3(0.08, 0.12, 0.2), u.theme.x > 0.5), a * cover);
+            let shade = u.extra.y;
+            let fill = mix(vec3(0.92, 0.95, 1.0), vec3(0.09, 0.13, 0.21), shade);
+            let opacity = 0.96 + 0.04 * (1.0 - abs(2.0 * shade - 1.0));
+            col = mix(col, fill, cover * opacity);
+            col = mix(col, vec3(1.0), clamp(1.0 - abs(pd + 0.5), 0.0, 1.0) * 0.22);
+            let tp = px - u.txt.xy;
+            if (tp.x >= 0.0 && tp.y >= 0.0 && tp.x < u.txt.z && tp.y < u.txt.w) {
+                let a = textureLoad(label, vec2<i32>(tp), 0).r;
+                let dark_ink = mix(vec3(0.08, 0.12, 0.2), vec3(0.0), smoothstep(0.0, 0.5, shade));
+                let light_ink = mix(vec3(1.0), vec3(0.97, 0.98, 1.0), smoothstep(0.64, 1.0, shade));
+                let ink = select(dark_ink, light_ink, shade >= 0.596);
+                col = mix(col, ink, a * cover);
+            }
         }
     }
 
@@ -157,11 +171,17 @@ fn fs(in: VO) -> @location(0) vec4<f32> {
     let g_on = gside == 0.0 || (gside > 0.0 && gpm.y >= u.ghost_fx.z) || (gside < 0.0 && gpm.y < u.ghost_fx.z);
     let gp = gpm + vec2(0.0, gside * u.ghost_r.z);
 
+    var gc = vec3(0.0);
+    var gc_set = false;
     if (u.ghost_glass.z > 0.0) {
         let gd = box_dist(gp, u.ghost_glass.xy, u.ghost_glass.xy + u.ghost_glass.zw, u.ghost_r.x);
         let cover = clamp(0.5 - gd, 0.0, 1.0) * u.ghost_fx.x;
         if (cover > 0.0) {
-            col = mix(col, glass_color(px), cover);
+            if (!gc_set) {
+                gc = glass_color(px);
+                gc_set = true;
+            }
+            col = mix(col, gc, cover);
         }
     }
     var ghost_shape2 = 0.0;
@@ -170,7 +190,11 @@ fn fs(in: VO) -> @location(0) vec4<f32> {
         ghost_shape2 = clamp(0.5 - gd2, 0.0, 1.0);
         let cover2 = ghost_shape2 * u.ghost_fx.x;
         if (cover2 > 0.0) {
-            col = mix(col, glass_color(px), cover2);
+            if (!gc_set) {
+                gc = glass_color(px);
+                gc_set = true;
+            }
+            col = mix(col, gc, cover2);
         }
     }
 
@@ -178,7 +202,11 @@ fn fs(in: VO) -> @location(0) vec4<f32> {
         let gd = box_dist(pm, u.glass.xy, u.glass.xy + u.glass.zw, u.glass_extra.x);
         let cover = clamp(0.5 - gd, 0.0, 1.0) * u.fx.x;
         if (cover > 0.0) {
-            col = mix(col, glass_color(px), cover);
+            if (!gc_set) {
+                gc = glass_color(px);
+                gc_set = true;
+            }
+            col = mix(col, gc, cover);
         }
     }
 
@@ -187,7 +215,11 @@ fn fs(in: VO) -> @location(0) vec4<f32> {
         let lift = select(u.fx2.x, max(u.fx2.x, ghost_shape2), u.fx2.z > 0.5);
         let cover2 = clamp(0.5 - gd2, 0.0, 1.0) * u.fx.x * lift;
         if (cover2 > 0.0) {
-            col = mix(col, glass_color(px), cover2);
+            if (!gc_set) {
+                gc = glass_color(px);
+                gc_set = true;
+            }
+            col = mix(col, gc, cover2);
         }
     }
 
@@ -218,7 +250,11 @@ fn fs(in: VO) -> @location(0) vec4<f32> {
                     }
                 }
             } else {
-                lc = glass_color(px);
+                if (!gc_set) {
+                    gc = glass_color(px);
+                    gc_set = true;
+                }
+                lc = gc;
                 let ip = px - u.loupe_info.xy;
                 if (ip.x >= 0.0 && ip.y >= 0.0 && ip.x < u.loupe_info.z && ip.y < u.loupe_info.w) {
                     lc = over(lc, textureLoad(loupe_tex, vec2<i32>(ip), 0));

@@ -1,23 +1,30 @@
-use crate::{
-    App, MenuAction, UserEvent,
-    convert::{self, Kind, Progress, ResizeFilter, Source},
-    convert_ui::{ConvertWindow, Effect, Looked, MAX_FILES, Wd, filter_label, look_up},
-    dialogs, hwnd_of,
-    menu::{self, Entry},
-    text::Text,
-};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Instant,
-};
+use crate::app_settings::finish_close_panel;
+use crate::convert::*;
+use crate::convert_ui::*;
+use crate::menu::{self, Entry, Open};
+use crate::settings::{self, CommonEv};
+use crate::text::Text;
+use crate::{App, MenuAction, UserEvent, config, dialogs, hwnd_of, par};
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{Error, ErrorKind, Read, Result as IoResult};
+use std::mem::take;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tray_icon::menu::MenuId;
-use winit::{
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::ActiveEventLoop,
-    keyboard::{Key, NamedKey},
-    window::{CursorIcon, WindowId},
-};
+use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key, NamedKey};
+use winit::window::WindowId;
 
 #[derive(Clone, Copy)]
 pub enum ConvertPick {
@@ -26,17 +33,9 @@ pub enum ConvertPick {
 }
 
 pub(crate) fn windows_dir() -> PathBuf {
-    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
     let mut buf = [0u16; 260];
     let n = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
-    if n == 0 || n >= buf.len() {
-        return PathBuf::from(r"C:\Windows");
-    }
-    PathBuf::from(String::from_utf16_lossy(&buf[..n]))
-}
-
-fn is_image(p: &std::path::Path) -> bool {
-    p.extension().and_then(|e| e.to_str()).is_some_and(crate::convert::can_read)
+    if n == 0 || n >= buf.len() { PathBuf::from(r"C:\Windows") } else { PathBuf::from(String::from_utf16_lossy(&buf[..n])) }
 }
 
 fn expand(paths: Vec<PathBuf>, limit: usize) -> Vec<PathBuf> {
@@ -46,111 +45,104 @@ fn expand(paths: Vec<PathBuf>, limit: usize) -> Vec<PathBuf> {
         if out.len() >= limit {
             break;
         }
-        if p.is_dir() {
-            let file = |e: &std::fs::DirEntry, q: &std::path::Path| e.file_type().is_ok_and(|t| if t.is_symlink() { q.is_file() } else { t.is_file() });
-            let mut inner = Vec::new();
-            let mut scanned = 0;
-            for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-                scanned += 1;
-                if scanned > max_scan || out.len() + inner.len() >= limit {
-                    break;
-                }
-                let q = e.path();
-                if is_image(&q) && file(&e, &q) {
-                    inner.push(q);
-                }
-            }
-            inner.sort();
-            out.extend(inner);
-        } else {
+        if !p.is_dir() {
             out.push(p);
+            continue;
         }
+        let mut inner = Vec::new();
+        for (scanned, e) in fs::read_dir(&p).into_iter().flatten().flatten().enumerate() {
+            if scanned >= max_scan || out.len() + inner.len() >= limit {
+                break;
+            }
+            let q = e.path();
+            if q.extension().and_then(|e| e.to_str()).is_some_and(can_read)
+                && e.file_type().is_ok_and(|t| if t.is_symlink() { q.is_file() } else { t.is_file() })
+            {
+                inner.push(q);
+            }
+        }
+        inner.sort();
+        out.extend(inner);
     }
     out
-}
-
-fn keep_dropped(dropped: &mut Vec<PathBuf>, path: PathBuf) {
-    if dropped.len() < MAX_FILES {
-        dropped.push(path);
-    }
 }
 
 fn rehover(w: &mut ConvertWindow, text: &Text) {
     let hit = w.hit(text, w.cursor.0, w.cursor.1).map(|(id, _)| id);
     if hit != w.hover {
         w.hover = hit;
-        let icon = match hit {
-            Some(Wd::FPercent | Wd::FW | Wd::FH | Wd::FTemplate) => CursorIcon::Text,
-            Some(_) => CursorIcon::Pointer,
-            None => CursorIcon::Default,
-        };
-        w.window.set_cursor(icon);
-    }
-}
-
-fn menu_key(key: &Key) -> Option<u16> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP};
-    match key {
-        Key::Named(NamedKey::ArrowDown) => Some(VK_DOWN.0),
-        Key::Named(NamedKey::ArrowUp) => Some(VK_UP.0),
-        Key::Named(NamedKey::ArrowLeft) => Some(VK_LEFT.0),
-        Key::Named(NamedKey::ArrowRight) => Some(VK_RIGHT.0),
-        Key::Named(NamedKey::Enter) => Some(VK_RETURN.0),
-        Key::Named(NamedKey::Space) => Some(VK_SPACE.0),
-        Key::Named(NamedKey::Escape) => Some(VK_ESCAPE.0),
-        _ => None,
+        w.set_pointer(hit.is_some(), matches!(hit, Some(Wd::FPercent | Wd::FW | Wd::FH | Wd::FTemplate)));
     }
 }
 
 const MAX_REQUEST_BYTES: u64 = 4 << 20;
 
-pub(crate) fn requests_dir() -> PathBuf {
-    std::env::temp_dir().join("snipping-requests")
+fn is_regular_dir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.is_symlink())
 }
 
-pub(crate) fn queue_request(dir: &Path, body: &str) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink() || !m.is_dir()) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "request directory is not a regular folder"));
+pub(crate) fn requests_dir() -> PathBuf {
+    env::temp_dir().join("snipping-requests")
+}
+
+pub(crate) fn queue_request(dir: &Path, body: &str) -> IoResult<()> {
+    let bad = || Error::new(ErrorKind::InvalidInput, "request directory is not a regular folder");
+    if fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink() || !m.is_dir()) {
+        return Err(bad());
     }
-    std::fs::create_dir_all(dir)?;
-    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "request directory is not a regular folder"));
+    fs::create_dir_all(dir)?;
+    if !is_regular_dir(dir) {
+        return Err(bad());
     }
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    convert::write_atomic(&dir.join(format!("{}-{nanos}.txt", std::process::id())), body.as_bytes())
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    write_atomic(&dir.join(format!("{}-{nanos}.txt", process::id())), body.as_bytes())
+}
+
+const WIDE_REQUEST: &str = "--utf16=";
+
+pub(crate) fn request_line(path: &OsStr) -> String {
+    if let Some(s) = path.to_str()
+        && !s.is_empty()
+        && !s.starts_with("--")
+        && !s.trim().is_empty()
+        && !s.chars().any(char::is_control)
+    {
+        return s.to_owned();
+    }
+    WIDE_REQUEST.to_owned() + &path.encode_wide().map(|u| format!("{u:04x}")).collect::<String>()
+}
+
+fn request_path(line: &str) -> PathBuf {
+    let Some(hex) = line.strip_prefix(WIDE_REQUEST).filter(|h| !h.is_empty() && h.len() % 4 == 0 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
+        return PathBuf::from(line);
+    };
+    let units: Option<Vec<u16>> = (0..hex.len()).step_by(4).map(|i| u16::from_str_radix(hex.get(i..i + 4)?, 16).ok()).collect();
+    units.map_or_else(|| PathBuf::from(line), |u| PathBuf::from(OsString::from_wide(&u)))
 }
 
 pub(crate) fn reveal_in_explorer(path: &Path) {
-    let Some(raw) = path.to_str() else {
-        return;
+    let raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let eq_lit = |a: &[u16], s: &[u8]| a.len() == s.len() && a.iter().zip(s).all(|(&u, &b)| u == u16::from(b));
+    let mut trimmed = if raw.len() >= 8 && eq_lit(&raw[..8], br"\\?\UNC\") {
+        let mut unc = Vec::with_capacity(raw.len() - 6);
+        unc.extend_from_slice(&[92, 92]);
+        unc.extend_from_slice(&raw[8..]);
+        unc
+    } else if raw.len() >= 4 && eq_lit(&raw[..4], br"\\?\") {
+        raw[4..].to_vec()
+    } else {
+        raw
     };
-    let text = raw.strip_prefix(r"\\?\UNC\").map(|rest| format!(r"\\{rest}")).unwrap_or_else(|| raw.strip_prefix(r"\\?\").unwrap_or(raw).to_string());
-    if text.is_empty() || text.chars().any(|c| c == '"' || c.is_control()) {
+    while trimmed.last().is_some_and(|&u| u == 92 || u == 47) {
+        trimmed.pop();
+    }
+    if trimmed.is_empty() || trimmed.iter().any(|&u| u == 34 || u < 32 || u == 127) {
         return;
     }
-    let trimmed = text.trim_end_matches(['\\', '/']);
-    if trimmed.is_empty() {
-        return;
-    }
-    use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new(windows_dir().join("explorer.exe")).raw_arg(format!("/select,\"{trimmed}\"")).spawn();
-}
-
-fn read_request(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut buf = Vec::new();
-    std::fs::File::open(path).ok()?.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_REQUEST_BYTES {
-        return None;
-    }
-    String::from_utf8(buf).ok()
-}
-
-fn request_file(name: &std::ffi::OsStr) -> bool {
-    let Some(name) = name.to_str() else { return false };
-    let Some(stem) = name.strip_suffix(".txt") else { return false };
-    let Some((pid, nanos)) = stem.split_once('-') else { return false };
-    !pid.is_empty() && !nanos.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && nanos.bytes().all(|b| b.is_ascii_digit())
+    let mut arg: Vec<u16> = "/select,\"".encode_utf16().collect();
+    arg.extend_from_slice(&trimmed);
+    arg.push(34);
+    let _ = Command::new(windows_dir().join("explorer.exe")).raw_arg(OsString::from_wide(&arg)).spawn();
 }
 
 fn take_requests(dir: &Path) -> Vec<String> {
@@ -158,20 +150,24 @@ fn take_requests(dir: &Path) -> Vec<String> {
     let commands = ["--settings", "--record", "--capture"];
     let mut asked = [false; 3];
     let mut bytes = 0;
-    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
+    if !is_regular_dir(dir) {
         return lines;
     }
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    let fresh = |m: fs::Metadata| m.len() <= MAX_REQUEST_BYTES && !m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(120)));
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = e.path();
-        if !request_file(&e.file_name()) || !e.file_type().is_ok_and(|t| t.is_file()) {
+        let valid = e.file_name().to_str().and_then(|s| s.strip_suffix(".txt")).and_then(|s| s.split_once('-')).is_some_and(|(a, b)| is_digits(a) && is_digits(b));
+        if !valid || !e.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
-        let readable = e.metadata().is_ok_and(|m| {
-            m.len() <= MAX_REQUEST_BYTES && !m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|age| age > std::time::Duration::from_secs(120)))
-        });
-        if readable && let Some(text) = read_request(&path) {
+        let mut buf = Vec::new();
+        let read = e.metadata().is_ok_and(fresh)
+            && File::open(&path).is_ok_and(|f| f.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut buf).is_ok())
+            && buf.len() as u64 <= MAX_REQUEST_BYTES;
+        if read && let Ok(text) = String::from_utf8(buf) {
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                if let Some(i) = commands.iter().position(|command| *command == line) {
+                if let Some(i) = commands.iter().position(|c| *c == line) {
                     asked[i] = true;
                 } else if lines.len() < MAX_FILES && line.len() <= MAX_REQUEST_BYTES as usize - bytes {
                     bytes += line.len();
@@ -179,38 +175,14 @@ fn take_requests(dir: &Path) -> Vec<String> {
                 }
             }
         }
-        let _ = std::fs::remove_file(&path);
+        let _ = fs::remove_file(&path);
     }
-    lines.extend(commands.into_iter().zip(asked).filter(|(_, asked)| *asked).map(|(command, _)| command.to_string()));
+    lines.extend(commands.into_iter().zip(asked).filter(|(_, on)| *on).map(|(c, _)| c.to_string()));
     lines
 }
 
-pub(crate) fn cancel_all(batches: &[Arc<Progress>]) {
-    for p in batches {
-        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 pub(crate) fn running(batches: &[Arc<Progress>]) -> u32 {
-    batches.iter().filter(|p| !p.ended.load(std::sync::atomic::Ordering::Relaxed)).count() as u32
-}
-
-fn register(batches: &mut Vec<Arc<Progress>>, progress: Arc<Progress>) {
-    batches.retain(|p| !p.ended.load(std::sync::atomic::Ordering::Relaxed));
-    batches.push(progress);
-}
-
-fn end_batch(progress: &Progress, notify: &dyn Fn()) {
-    progress.ended.store(true, std::sync::atomic::Ordering::Relaxed);
-    notify();
-}
-
-fn fail_the_rest(progress: &Progress) {
-    let mut outcomes = progress.outcomes.lock().unwrap_or_else(|e| e.into_inner());
-    for o in outcomes.iter_mut().filter(|o| o.is_none()) {
-        *o = Some(convert::Outcome::Failed("internal error".to_string()));
-        progress.finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    batches.iter().filter(|p| !p.ended.load(Relaxed)).count() as u32
 }
 
 impl App {
@@ -224,27 +196,15 @@ impl App {
         }
         let mut fill = Some(fill);
         if self.convert.is_none() {
-            crate::settings::refresh_motion();
-            match ConvertWindow::new(el, self.config.theme.is_dark()) {
-                Ok(mut w) => {
-                    w.apply_prefs(&self.config.convert);
-                    self.look_up_files(w.id(), std::mem::take(&mut files), true);
-                    if let Some(f) = fill.take() {
-                        f(&mut w);
-                    }
-                    self.convert = Some(w);
-                    self.draw_convert();
-                    if let Some(w) = &self.convert {
-                        crate::settings::cloak(&w.window, true);
-                        w.show();
-                    }
-                    self.draw_convert();
-                    if let Some(w) = self.convert.as_mut() {
-                        w.begin_opening();
-                    }
-                }
-                Err(_) => return,
+            settings::refresh_motion();
+            let Ok(mut w) = ConvertWindow::new(el, self.config.theme.is_dark(), &self.config.convert) else {
+                return;
+            };
+            self.look_up_files(w.id(), take(&mut files), true);
+            if let Some(f) = fill.take() {
+                f(&mut w);
             }
+            self.open_panel(|a| &mut a.convert, w, Self::draw_convert);
         }
         if let Some(id) = self.convert.as_ref().map(|w| w.id()) {
             self.look_up_files(id, files, true);
@@ -260,8 +220,7 @@ impl App {
     }
 
     pub(crate) fn open_convert_pixels(&mut self, el: &ActiveEventLoop, rgba: Vec<u8>, w: u32, h: u32) {
-        let stamp = crate::config::now_stamp();
-        let name = crate::config::expand_name(&self.config.file_name, &stamp);
+        let name = config::expand_name(&self.config.file_name, &config::now_stamp());
         let dir = self.config.save_dir.clone();
         self.open_convert_with(el, Vec::new(), move |win| win.add_pixels(Arc::new(rgba), w, h, name, Some(dir)));
     }
@@ -271,18 +230,15 @@ impl App {
         let mut settings = false;
         let (mut record, mut capture) = (false, false);
         for line in take_requests(&requests_dir()) {
-            if line == "--settings" {
-                settings = true;
-            } else if line == "--record" {
-                record = true;
-            } else if line == "--capture" {
-                capture = true;
-            } else {
-                files.push(PathBuf::from(line));
+            match line.as_str() {
+                "--settings" => settings = true,
+                "--record" => record = true,
+                "--capture" => capture = true,
+                _ => files.push(request_path(&line)),
             }
         }
         if settings {
-            self.open_settings(el);
+            self.open_settings(el, 0);
         }
         if !files.is_empty() {
             self.open_convert(el, files);
@@ -293,12 +249,12 @@ impl App {
     }
 
     pub(crate) fn convert_from_args(&mut self, el: &ActiveEventLoop) {
-        let args: Vec<String> = crate::args_lossy().into_iter().skip(1).collect();
-        match args.first().map(String::as_str) {
+        let args: Vec<OsString> = env::args_os().skip(1).collect();
+        match args.first().and_then(|a| a.to_str()) {
             Some("--record") => return self.capture_request(true),
             Some("--capture") => return self.capture_request(false),
             Some("--convert-ui") if args.len() > 1 => self.open_convert(el, args[1..].iter().map(PathBuf::from).collect()),
-            Some("--settings") => self.open_settings(el),
+            Some("--settings") => self.open_settings(el, 0),
             _ => {}
         }
         self.convert_request(el);
@@ -314,19 +270,11 @@ impl App {
 
     pub(crate) fn close_convert(&mut self) {
         menu::dismiss();
-        if let Some(w) = &self.convert
-            && let Some(p) = &w.progress
-        {
-            p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(p) = self.convert.as_ref().and_then(|w| w.progress.as_ref()) {
+            p.cancel.store(true, Relaxed);
         }
         self.remember_convert_options();
-        if let Some(w) = self.convert.as_mut() {
-            w.finish_opening();
-            let window = w.window.clone();
-            crate::settings::dismiss(&window, |t| w.present_closing(t));
-        }
-        self.convert = None;
-        crate::mem::trim();
+        finish_close_panel(&mut self.convert);
     }
 
     pub(crate) fn remember_convert_options(&mut self) {
@@ -348,7 +296,7 @@ impl App {
         let Some(e) = w.editor_mut() else {
             return false;
         };
-        e.insert(c);
+        e.insert_str(c.encode_utf8(&mut [0; 4]));
         w.window.request_redraw();
         true
     }
@@ -362,216 +310,144 @@ impl App {
     }
 
     fn convert_event_inner(&mut self, ev: WindowEvent) {
-        let Some(text) = self.text.clone() else {
-            return;
-        };
-        if matches!(&ev, WindowEvent::MouseInput { state: ElementState::Pressed, .. } | WindowEvent::KeyboardInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::DroppedFile(_))
-            && self.convert.as_ref().is_some_and(|w| w.opening.is_some())
-        {
-            if let Some(w) = self.convert.as_mut() {
-                w.finish_opening();
-            }
+        let (Some(text), Some(w)) = (self.text.clone(), self.convert.as_mut()) else { return };
+        let close = w.hover == Some(Wd::Close);
+        let (interrupted, common) = w.common_event(&ev, close);
+        if interrupted {
             self.draw_convert();
         }
-        match ev {
-            WindowEvent::CloseRequested => self.close_convert(),
-            WindowEvent::RedrawRequested if self.convert.as_mut().is_some_and(|w| !w.frames.allow()) => {}
-            WindowEvent::RedrawRequested | WindowEvent::Resized(_) => {
-                let dropped = self.convert.as_mut().map(|w| (w.id(), std::mem::take(&mut w.dropped)));
-                if let Some((id, dropped)) = dropped {
+        match common {
+            CommonEv::Close => return self.close_convert(),
+            CommonEv::Handled => return,
+            CommonEv::Redraw => {
+                if let Some((id, dropped)) = self.convert.as_mut().map(|w| (w.id(), take(&mut w.dropped))) {
                     self.look_up_files(id, dropped, true);
                 }
-                self.draw_convert();
+                return self.draw_convert();
             }
-            WindowEvent::ModifiersChanged(m) => {
-                if let Some(w) = self.convert.as_mut() {
-                    w.mods = m.state();
-                }
-            }
+            CommonEv::Dragged => return self.revive_frames(),
+            CommonEv::None => {}
+        }
+        let Some(w) = self.convert.as_mut() else { return };
+        let mut redraw = false;
+        let mut effect = None;
+        match ev {
             WindowEvent::DroppedFile(path) => {
-                if let Some(w) = self.convert.as_mut() {
-                    keep_dropped(&mut w.dropped, path);
-                    w.window.request_redraw();
-                }
+                if w.dropped.len() < MAX_FILES { w.dropped.push(path); }
+                redraw = true;
             }
-            WindowEvent::ThemeChanged(_) => {
-                if let Some(w) = &self.convert {
-                    w.window.request_redraw();
-                }
-            }
+            WindowEvent::ThemeChanged(_) => redraw = true,
             WindowEvent::MouseWheel { delta, .. } => {
-                if let Some(w) = self.convert.as_mut()
-                    && w.over_list(w.cursor.0, w.cursor.1)
-                {
+                let (lx, ly) = (w.cursor.0 / w.scale(), w.cursor.1 / w.scale());
+                if (16.0..312.0).contains(&lx) && (126.0..644.0).contains(&ly) {
                     let dy = match delta {
                         MouseScrollDelta::LineDelta(_, y) => -y * 42.0,
                         MouseScrollDelta::PixelDelta(p) => -(p.y as f32) / w.window.scale_factor() as f32,
                     };
                     w.scroll_by(dy);
                     rehover(w, &text);
-                    w.window.request_redraw();
+                    redraw = true;
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let Some(w) = self.convert.as_mut() else {
-                    return;
-                };
                 w.cursor = (position.x as f32, position.y as f32);
                 if let Some(drag) = w.drag {
-                    let rect = w.layout(&text).items.iter().find(|p| p.id == drag).map(|p| p.rect);
-                    if let Some(r) = rect {
+                    if let Some(r) = w.layout(&text).items.iter().find(|p| p.id == drag).map(|p| p.rect) {
                         w.slider_from_x(drag, r, w.cursor.0);
                     }
-                    w.window.request_redraw();
-                    return;
+                } else {
+                    rehover(w, &text);
                 }
-                rehover(w, &text);
-                w.window.request_redraw();
+                redraw = true;
             }
-            WindowEvent::CursorLeft { .. } => {
-                if let Some(w) = self.convert.as_mut()
-                    && w.hover.take().is_some()
-                {
-                    w.window.request_redraw();
-                }
-            }
+            WindowEvent::CursorLeft { .. } if w.hover.take().is_some() => redraw = true,
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
-                if let Some(w) = self.convert.as_mut() {
-                    w.presses.release(Instant::now());
-                    if w.drag.take().is_some() {
-                        rehover(w, &text);
-                    }
-                    w.window.request_redraw();
-                }
+                w.presses.release(Instant::now());
+                if w.drag.take().is_some() { rehover(w, &text); }
+                redraw = true;
             }
             WindowEvent::Focused(false) => {
-                if menu::is_open() {
-                    menu::close();
-                }
+                if menu::is_open() { menu::close(); }
                 if let Some(w) = self.convert.as_mut() {
                     w.presses.release(Instant::now());
                     w.window.request_redraw();
                 }
+                return;
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                let effect = {
-                    let Some(w) = self.convert.as_mut() else {
-                        return;
-                    };
-                    if w.in_title_bar(w.cursor.1) {
-                        let _ = w.window.drag_window();
-                        self.revive_frames();
-                        return;
-                    }
-                    let hit = w.hit(&text, w.cursor.0, w.cursor.1);
-                    let effect = match hit {
-                        Some((wd, rect)) => {
-                            if !matches!(wd, Wd::FPercent | Wd::FW | Wd::FH | Wd::FTemplate) {
-                                w.presses.press(wd, Instant::now());
-                            }
-                            w.click(wd, rect)
+                effect = match w.hit(&text, w.cursor.0, w.cursor.1) {
+                    Some((wd, rect)) => {
+                        if !matches!(wd, Wd::FPercent | Wd::FW | Wd::FH | Wd::FTemplate) {
+                            w.presses.press(wd, Instant::now());
                         }
-                        None => {
-                            w.focus = None;
-                            None
-                        }
-                    };
-                    if matches!(effect, Some(Effect::FormatMenu(_) | Effect::FilterMenu(_) | Effect::AddFiles | Effect::ChooseFolder)) {
-                        w.presses.release(Instant::now());
+                        w.click(wd, rect)
                     }
-                    rehover(w, &text);
-                    effect
+                    None => { w.focus = None; None }
                 };
-                if let Some(w) = &self.convert {
-                    w.window.request_redraw();
+                if matches!(effect, Some(Effect::FormatMenu(_) | Effect::FilterMenu(_) | Effect::AddFiles | Effect::ChooseFolder)) {
+                    w.presses.release(Instant::now());
                 }
-                if let Some(effect) = effect {
-                    self.convert_effect(effect);
-                }
+                rehover(w, &text);
+                redraw = true;
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 if menu::is_open() {
-                    if let Some(vk) = menu_key(&event.logical_key) {
-                        menu::key(vk);
+                    if let Key::Named(k) = event.logical_key
+                        && let Some((_, vk)) = [(NamedKey::ArrowDown, VK_DOWN), (NamedKey::ArrowUp, VK_UP), (NamedKey::ArrowLeft, VK_LEFT), (NamedKey::ArrowRight, VK_RIGHT), (NamedKey::Enter, VK_RETURN), (NamedKey::Space, VK_SPACE), (NamedKey::Escape, VK_ESCAPE)].into_iter().find(|(n, _)| *n == k)
+                    {
+                        menu::key(vk.0);
                     }
                     return;
                 }
-                let ctrl = self.convert.as_ref().is_some_and(|w| w.mods.control_key());
-                let Some(w) = self.convert.as_mut() else {
-                    return;
-                };
+                let ctrl = w.mods.control_key();
                 if w.focus.is_some() {
-                    let paste = |w: &mut ConvertWindow| {
-                        if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text())
-                            && let Some(e) = w.editor_mut()
-                        {
-                            e.insert_str(t.lines().next().unwrap_or(""));
-                        }
-                    };
                     match &event.logical_key {
-                        Key::Named(NamedKey::Escape) | Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Tab) => w.focus = None,
-                        Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => paste(w),
-                        key => {
-                            if let Some(e) = w.editor_mut() {
-                                match key {
-                                    Key::Named(NamedKey::Backspace) => e.backspace(),
-                                    Key::Named(NamedKey::Delete) => e.delete(),
-                                    Key::Named(NamedKey::ArrowLeft) => e.left(),
-                                    Key::Named(NamedKey::ArrowRight) => e.right(),
-                                    Key::Named(NamedKey::Home) => e.home(),
-                                    Key::Named(NamedKey::End) => e.end(),
-                                    Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => e.all = true,
-                                    _ => {}
-                                }
+                        Key::Named(NamedKey::Escape | NamedKey::Enter | NamedKey::Tab) => w.focus = None,
+                        Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => {
+                            if let Ok(t) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) && let Some(e) = w.editor_mut() {
+                                e.insert_str(t.lines().next().unwrap_or(""));
                             }
                         }
+                        key => { if let Some(e) = w.editor_mut() { e.handle_key(key, ctrl); } }
                     }
+                    redraw = true;
                 } else if matches!(&event.logical_key, Key::Named(NamedKey::Escape)) {
-                    self.close_convert();
-                    return;
-                }
-                if let Some(w) = &self.convert {
-                    w.window.request_redraw();
+                    return self.close_convert();
                 }
             }
             _ => {}
         }
+        if redraw { w.window.request_redraw(); }
+        if let Some(effect) = effect { self.convert_effect(effect); }
     }
 
     fn convert_effect(&mut self, effect: Effect) {
         match effect {
             Effect::Close => self.close_convert(),
-            Effect::AddFiles => {
-                let Some(w) = &self.convert else { return };
-                let (window, proxy) = (w.id(), self.proxy.clone());
-                dialogs::in_background(window.into(), hwnd_of(&w.window), move |owner| {
-                    let res = dialogs::open_images(owner).map_err(|e| format!("{e:#}"));
-                    let _ = proxy.send_event(UserEvent::ConvertFiles(window, res));
-                });
-            }
-            Effect::ChooseFolder => {
-                let Some(w) = &self.convert else { return };
-                let (window, proxy) = (w.id(), self.proxy.clone());
-                let start = w.out_dir.clone().unwrap_or_else(|| self.config.save_dir.clone());
-                dialogs::in_background(window.into(), hwnd_of(&w.window), move |owner| {
-                    let res = dialogs::pick_folder(owner, &start).map_err(|e| format!("{e:#}"));
-                    let _ = proxy.send_event(UserEvent::ConvertFolder(window, res));
-                });
+            Effect::AddFiles | Effect::ChooseFolder => {
+                if let Some(w) = &self.convert {
+                    let start = matches!(effect, Effect::ChooseFolder).then(|| w.out_dir.clone().unwrap_or_else(|| self.config.save_dir.clone()));
+                    let (id, proxy) = (w.window.id(), self.proxy.clone());
+                    dialogs::in_background(id.into(), hwnd_of(&w.window), move |owner| {
+                        let _ = proxy.send_event(match start {
+                            Some(dir) => UserEvent::ConvertFolder(id, dialogs::pick_folder(owner, &dir).map_err(|e| format!("{e:#}"))),
+                            None => UserEvent::ConvertFiles(id, dialogs::open_images(owner).map_err(|e| format!("{e:#}"))),
+                        });
+                    });
+                }
             }
             Effect::FormatMenu(rect) => {
-                let w_kinds: &[Kind] = if self.convert.as_ref().is_some_and(|w| w.animation) { &Kind::ANIMATIONS } else { &Kind::IMAGES };
-                let entries: Vec<(String, ConvertPick)> = w_kinds.iter().map(|k| (k.label().to_string(), ConvertPick::Format(*k))).collect();
-                self.convert_dropdown(rect, entries);
+                let kinds: &[Kind] = if self.convert.as_ref().is_some_and(|w| w.animation) { &Kind::ANIMATIONS } else { &Kind::IMAGES };
+                self.convert_dropdown(rect, kinds.iter().map(|&k| (k.label(), ConvertPick::Format(k))));
             }
             Effect::FilterMenu(rect) => {
-                let entries: Vec<(String, ConvertPick)> =
-                    [ResizeFilter::Lanczos, ResizeFilter::CatmullRom, ResizeFilter::Bilinear, ResizeFilter::Nearest].iter().map(|f| (filter_label(*f).to_string(), ConvertPick::Filter(*f))).collect();
-                self.convert_dropdown(rect, entries);
+                let filters = [ResizeFilter::Lanczos, ResizeFilter::CatmullRom, ResizeFilter::Bilinear, ResizeFilter::Nearest];
+                self.convert_dropdown(rect, filters.into_iter().map(|f| (filter_label(f), ConvertPick::Filter(f))));
             }
             Effect::Cancel => {
-                if let Some(w) = self.convert.as_ref() {
+                if let Some(w) = &self.convert {
                     if let Some(p) = &w.progress {
-                        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        p.cancel.store(true, Relaxed);
                     }
                     w.window.request_redraw();
                 }
@@ -579,7 +455,7 @@ impl App {
             Effect::OpenFolder => {
                 let first = self.convert.as_ref().and_then(|w| {
                     w.files.iter().find_map(|f| match &f.status {
-                        crate::convert_ui::Status::Done(p) | crate::convert_ui::Status::Kept(p, _) => Some(p.clone()),
+                        Status::Done(p) | Status::Kept(p, _) => Some(p.clone()),
                         _ => None,
                     })
                 });
@@ -589,62 +465,31 @@ impl App {
             }
             Effect::Convert => {
                 self.remember_convert_options();
-                self.start_convert()
+                self.start_convert();
             }
         }
     }
 
-    pub(crate) fn convert_files_chosen(&mut self, window: WindowId, res: Result<Option<Vec<PathBuf>>, String>) {
-        if !self.convert.as_ref().is_some_and(|w| w.id() == window) {
-            return;
-        }
-        if let Ok(Some(files)) = res {
-            self.look_up_files(window, files, false);
-        }
-    }
-
-    fn look_up_files(&self, window: WindowId, paths: Vec<PathBuf>, folders: bool) {
+    pub(crate) fn look_up_files(&self, window: WindowId, paths: Vec<PathBuf>, folders: bool) {
         if paths.is_empty() {
             return;
         }
         let proxy = self.proxy.clone();
-        let _ = std::thread::Builder::new().name("convert-look".into()).spawn(move || {
+        let _ = thread::Builder::new().name("convert-look".into()).spawn(move || {
             let paths = if folders { expand(paths, MAX_FILES) } else { paths };
             let _ = proxy.send_event(UserEvent::ConvertLooked(window, look_up(paths)));
         });
     }
 
-    pub(crate) fn convert_files_looked(&mut self, window: WindowId, looked: Looked) {
-        let Some(w) = self.convert.as_mut().filter(|w| w.id() == window) else {
-            return;
-        };
-        w.add_looked(looked);
-        w.window.request_redraw();
-        self.pump_estimate();
-    }
-
-    pub(crate) fn convert_folder_chosen(&mut self, window: WindowId, res: Result<Option<PathBuf>, String>) {
-        let Some(w) = self.convert.as_mut().filter(|w| w.id() == window) else {
-            return;
-        };
-        if let Ok(Some(dir)) = res {
-            w.out_dir = Some(dir);
-            w.window.request_redraw();
-        }
-    }
-
-    fn convert_dropdown(&mut self, rect: [f32; 4], entries: Vec<(String, ConvertPick)>) {
-        let Some(text) = self.text.clone() else {
-            return;
-        };
-        let Some(w) = self.convert.as_ref() else {
+    fn convert_dropdown(&mut self, rect: [f32; 4], entries: impl IntoIterator<Item = (&'static str, ConvertPick)>) {
+        let (Some(text), Some(w)) = (self.text.clone(), self.convert.as_ref()) else {
             return;
         };
         let origin = w.window.inner_position().map_or((0, 0), |p| (p.x, p.y));
         let scale = w.window.scale_factor() as f32;
         let at = (origin.0 + rect[0] as i32, origin.1 + (rect[1] + rect[3]) as i32 + (4.0 * scale) as i32);
         self.menu_actions.retain(|_, a| !matches!(a, MenuAction::ConvertPick(_)));
-        let list: Vec<Entry> = entries
+        let list = entries
             .into_iter()
             .enumerate()
             .map(|(i, (label, pick))| {
@@ -654,26 +499,13 @@ impl App {
             })
             .collect();
         let proxy = self.proxy.clone();
-        menu::show_passive(at, list, scale, self.config.theme.is_dark(), text, move |id| {
+        menu::show_with(at, list, scale, self.config.theme.is_dark(), text, move |id| {
             let _ = proxy.send_event(UserEvent::Menu(MenuId::new(id)));
-        });
-    }
-
-    pub(crate) fn convert_pick(&mut self, pick: ConvertPick) {
-        if let Some(w) = self.convert.as_mut() {
-            match pick {
-                ConvertPick::Format(k) => w.set_kind(k),
-                ConvertPick::Filter(f) => w.filter = f,
-            }
-            w.window.request_redraw();
-        }
+        }, Open::Passive);
     }
 
     pub(crate) fn pump_estimate(&mut self) {
-        if self.estimating {
-            return;
-        }
-        let Some(w) = self.convert.as_mut() else {
+        let (Some(w), false) = (self.convert.as_mut(), self.estimating) else {
             return;
         };
         let Some((round, src, params)) = w.estimate_wanted() else {
@@ -681,33 +513,21 @@ impl App {
         };
         let proxy = self.proxy.clone();
         self.estimating = true;
-        let spawned = std::thread::Builder::new().name("convert-estimate".into()).spawn(move || {
-            crate::par::lower_priority();
-            let res = convert::estimate(&src, &params).map_err(|e| format!("{e:#}"));
+        if let Err(e) = thread::Builder::new().name("convert-estimate".into()).spawn(move || {
+            par::lower_priority();
+            let res = estimate(&src, &params).map_err(|e| format!("{e:#}"));
             let _ = proxy.send_event(UserEvent::ConvertEstimate(round, res));
-        });
-        if let Err(e) = spawned {
+        }) {
             self.estimating = false;
             w.set_estimate(round, Err(format!("Cannot start image estimation: {e}")));
         }
     }
 
-    pub(crate) fn convert_estimate_done(&mut self, round: u64, res: Result<convert::Estimate, String>) {
-        self.estimating = false;
-        if let Some(w) = self.convert.as_mut() {
-            w.set_estimate(round, res);
-        }
-        self.pump_estimate();
-    }
-
     fn start_convert(&mut self) {
         let proxy = self.proxy.clone();
-        let Some(w) = self.convert.as_mut() else {
+        let Some(w) = self.convert.as_mut().filter(|w| !w.running() && !w.files.is_empty()) else {
             return;
         };
-        if w.running() || w.files.is_empty() {
-            return;
-        }
         if running(&self.converting) > 0 {
             w.status = Some(("The previous conversion is still finishing".to_string(), false));
             w.window.request_redraw();
@@ -723,23 +543,27 @@ impl App {
         };
         w.status = None;
         for (i, f) in w.files.iter_mut().enumerate() {
-            f.status = crate::convert_ui::Status::Waiting;
-            f.slot = Some(i);
+            (f.status, f.slot) = (Status::Waiting, Some(i));
         }
         let items: Vec<Source> = w.files.iter().map(|f| f.src.clone()).collect();
         let progress = Progress::new(items.len());
         w.progress = Some(progress.clone());
         let threads = w.threads;
         w.window.request_redraw();
-        register(&mut self.converting, progress.clone());
-        std::thread::spawn(move || {
+        self.converting.retain(|p| !p.ended.load(Relaxed));
+        self.converting.push(progress.clone());
+        thread::spawn(move || {
             let notify = || {
                 let _ = proxy.send_event(UserEvent::ConvertProgress);
             };
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| convert::run_batch(items, params, out, threads, progress.clone(), notify))).is_err() {
-                fail_the_rest(&progress);
+            if catch_unwind(AssertUnwindSafe(|| run_batch(items, params, out, threads, progress.clone(), notify))).is_err() {
+                for o in par::lock(&progress.outcomes).iter_mut().filter(|o| o.is_none()) {
+                    *o = Some(Outcome::Failed("internal error".to_string()));
+                    progress.finished.fetch_add(1, Relaxed);
+                }
             }
-            end_batch(&progress, &notify);
+            progress.ended.store(true, Relaxed);
+            notify();
         });
     }
 }

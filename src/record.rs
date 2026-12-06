@@ -1,32 +1,24 @@
 pub use crate::recfmt::Settings;
+use crate::convert::{Folders, PartFile, copy_atomic, rename_new, rename_unique, same_file};
+use crate::mp4::{discard_first, recover, remove_stage};
+use crate::anim::le24;
+use crate::menu::{ScreenDc, make_dib};
+use crate::settings::{PixExt, paint};
 use anyhow::{Result, anyhow, bail};
-use std::{
-    ffi::c_void,
-    fs::File,
-    path::{Path, PathBuf},
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc,
-    },
-    time::{Duration, Instant},
-};
-use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke, Transform};
-use windows::{
-    Win32::{
-        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM},
-        Graphics::Gdi::{
-            AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush,
-            GetDC, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
-        },
-        System::LibraryLoader::GetModuleHandleW,
-        UI::WindowsAndMessaging::{
-            CURSOR_SHOWING, CURSORINFO, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyWindow, DrawIconEx, GetCursorInfo, GetIconInfo, HICON, ICONINFO, RegisterClassExW, SW_SHOWNOACTIVATE,
-            ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-        },
-    },
-    core::w,
-};
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{self, *}};
+use std::sync::{Arc, Once, OnceLock, mpsc};
+use std::time::{Duration, Instant};
+use tiny_skia::{PathBuilder, Pixmap};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+use windows::core::w;
 
 const MAX_PIXELS: u64 = 8 * 1024 * 1024;
 const QUEUED_PICTURES: usize = 4;
@@ -39,13 +31,23 @@ pub struct Recorder {
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     full: Arc<AtomicBool>,
+    privacy: Arc<(AtomicUsize, std::sync::Mutex<crate::privacy::Settings>)>,
     grab: std::thread::Thread,
 }
 
 impl Recorder {
     pub fn set_paused(&self, on: bool) {
-        self.paused.store(on, Ordering::SeqCst);
+        self.paused.store(on, SeqCst);
         self.grab.unpark();
+    }
+
+    pub fn set_privacy(&self, settings: crate::privacy::Settings) {
+        if let Ok(mut slot) = self.privacy.1.lock()
+            && *slot != settings
+        {
+            *slot = settings;
+            self.privacy.0.fetch_add(1, Release);
+        }
     }
 
     pub fn stop(self) {
@@ -53,13 +55,13 @@ impl Recorder {
     }
 
     pub fn reached_size_limit(&self) -> bool {
-        self.full.load(Ordering::SeqCst)
+        self.full.load(SeqCst)
     }
 }
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.stop.store(true, SeqCst);
         self.grab.unpark();
     }
 }
@@ -75,29 +77,13 @@ pub fn check_area(area: [i32; 4]) -> Result<()> {
     Ok(())
 }
 
-fn create_recording_file(path: &Path) -> std::io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(path)
-}
-
-pub fn start(area: [i32; 4], settings: Settings, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) -> Result<Recorder> {
+pub fn start(area: [i32; 4], settings: Settings, privacy: crate::privacy::Settings, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) -> Result<Recorder> {
     check_area(area)?;
     let [_, _, w, h] = area;
     let work = work_dir();
-    sweep(&work);
     let path = work.join(format!("snipping-rec-{}-{}.{}.part", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()), settings.ext()));
-    let pipeline = if settings.mp4 {
-        crate::recfmt::Pipeline::new_mp4(settings, (w as u32, h as u32), path.clone())?
-    } else {
-        let file = create_recording_file(&path).map_err(|e| anyhow!("can't create the recording file: {e}"))?;
-        crate::recfmt::Pipeline::new(settings, (w as u32, h as u32), file).inspect_err(|_| {
-            let _ = std::fs::remove_file(&path);
-        })?
-    };
+    let lock = lock_recording(&path).map_err(|e| anyhow!("can't lock the recording file: {e}"))?;
+    let pipeline = crate::recfmt::Pipeline::new(settings, (w as u32, h as u32), &path)?;
     let stop = Arc::new(AtomicBool::new(false));
     let full = Arc::new(AtomicBool::new(false));
     let unreadable = Arc::new(OnceLock::<String>::new());
@@ -110,9 +96,13 @@ pub fn start(area: [i32; 4], settings: Settings, done: impl FnOnce(Result<PathBu
     let paused = Arc::new(AtomicBool::new(false));
     let pause_flag = paused.clone();
     let enc_unreadable = unreadable.clone();
+    let privacy_shared = Arc::new((AtomicUsize::new(0), std::sync::Mutex::new(privacy)));
+    let grab_privacy = privacy_shared.clone();
     let grabber = std::thread::Builder::new().name("snipping-rec-grab".into()).spawn(move || {
         std::thread::sleep(Duration::from_millis(150));
-        let mut grab = match Grabber::new(area, settings.pointer) {
+        let mut priv_gen = grab_privacy.0.load(Acquire);
+        let init_privacy = grab_privacy.1.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut grab = match Grabber::new(area, settings.pointer, &init_privacy) {
             Ok(g) => g,
             Err(e) => {
                 let _ = unreadable.set(format!("the screen can't be captured ({e:#})"));
@@ -126,8 +116,9 @@ pub fn start(area: [i32; 4], settings: Settings, done: impl FnOnce(Result<PathBu
         let mut cut = Duration::ZERO;
         let mut paused_since: Option<Instant> = None;
         let (mut tried, mut taken) = (false, false);
-        while !flag.load(Ordering::SeqCst) && begin.elapsed().saturating_sub(cut + paused_since.map_or(Duration::ZERO, |t| t.elapsed())) < limit {
-            if pause_flag.load(Ordering::SeqCst) {
+        let paused_dt = |p: Option<Instant>| p.map_or(Duration::ZERO, |t| t.elapsed());
+        while !flag.load(SeqCst) && begin.elapsed().saturating_sub(cut + paused_dt(paused_since)) < limit {
+            if pause_flag.load(SeqCst) {
                 paused_since.get_or_insert_with(Instant::now);
                 while used.try_recv().is_ok() {}
                 std::thread::park_timeout(Duration::from_secs(1));
@@ -137,18 +128,32 @@ pub fn start(area: [i32; 4], settings: Settings, done: impl FnOnce(Result<PathBu
                 cut += t.elapsed();
                 next = Instant::now();
             }
+            let g = grab_privacy.0.load(Acquire);
+            if g != priv_gen {
+                priv_gen = g;
+                if let Ok(s) = grab_privacy.1.lock() {
+                    grab.set_privacy(&s);
+                }
+            }
             tried = true;
-            if queued.load(Ordering::SeqCst) < QUEUED_PICTURES
+            if queued.load(SeqCst) < QUEUED_PICTURES
                 && let Some(px) = grab.grab()
             {
                 taken = true;
                 let at = Instant::now().checked_sub(cut).unwrap_or(begin);
-                queued.fetch_add(1, Ordering::SeqCst);
-                match tx.try_send((at, into_buffer(px, &used))) {
+                queued.fetch_add(1, SeqCst);
+                let buf = match used.try_recv() {
+                    Ok(mut buf) if buf.len() == px.len() => {
+                        buf.copy_from_slice(px);
+                        buf
+                    }
+                    _ => px.to_vec(),
+                };
+                match tx.try_send((at, buf)) {
                     Ok(()) => {}
                     Err(mpsc::TrySendError::Disconnected(_)) => break,
                     Err(mpsc::TrySendError::Full(_)) => {
-                        queued.fetch_sub(1, Ordering::SeqCst);
+                        queued.fetch_sub(1, SeqCst);
                     }
                 }
             }
@@ -168,7 +173,7 @@ pub fn start(area: [i32; 4], settings: Settings, done: impl FnOnce(Result<PathBu
         Ok(g) => g.thread().clone(),
         Err(e) => {
             drop(pipeline);
-            let _ = std::fs::remove_file(&path);
+            let _ = fs::remove_file(&path);
             return Err(e.into());
         }
     };
@@ -177,26 +182,26 @@ pub fn start(area: [i32; 4], settings: Settings, done: impl FnOnce(Result<PathBu
     let (enc_stop, enc_full) = (stop.clone(), full.clone());
     let encoder = std::thread::Builder::new().name("snipping-rec-encode".into()).spawn(move || {
         crate::par::lower_priority();
-        let mut cut_short = None;
-        let result = guarded(&enc_path, || {
-            let (result, warning) = run_encoder(pipeline, rx, &back, &enc_queued, &enc_path, &enc_stop, &enc_full, &enc_unreadable);
-            cut_short = warning;
-            result
-        });
+        let (result, cut_short) = guarded(&enc_path, lock, || run_encoder(pipeline, rx, &back, &enc_queued, &enc_path, &enc_stop, &enc_full, &enc_unreadable));
         done(result);
-        if let Some(why) = cut_short {
-            tell_cut_short(&why);
+        if let Some(why) = cut_short
+            && !crate::session::ending()
+        {
+            let text = format!("The recording stopped early because of an error. What was recorded until then is kept.\n\n{}", crate::sentence(&why));
+            std::thread::spawn(move || crate::convert::message_box(&text));
         }
     });
     if let Err(e) = encoder {
-        stop.store(true, Ordering::SeqCst);
+        stop.store(true, SeqCst);
         grab.unpark();
-        let _ = std::fs::remove_file(&path);
+        let _ = fs::remove_file(&path);
         return Err(e.into());
     }
 
-    Ok(Recorder { stop, paused, full, grab })
+    Ok(Recorder { stop, paused, full, privacy: privacy_shared, grab })
 }
+
+type RecordingOutcome = (Result<PathBuf, String>, Option<String>);
 
 #[allow(clippy::too_many_arguments)]
 fn run_encoder(
@@ -208,7 +213,7 @@ fn run_encoder(
     stop: &AtomicBool,
     full: &AtomicBool,
     unreadable: &OnceLock<String>,
-) -> (Result<PathBuf, String>, Option<String>) {
+) -> RecordingOutcome {
     let mut failure = None;
     let (mut pictures, mut kept) = (false, false);
     while let Ok((at, mut bgra)) = rx.recv() {
@@ -232,8 +237,8 @@ fn run_encoder(
     }
     drop(rx);
     match failure {
-        Some(e) if kept => match pipeline.finish() {
-            Ok(()) => (Ok(path.to_path_buf()), Some(e)),
+        Some(e) if kept => match finish_recording(pipeline, path) {
+            Ok(path) => (Ok(path), Some(e)),
             Err(_) => (Err(e), None),
         },
         Some(e) => {
@@ -244,40 +249,25 @@ fn run_encoder(
             drop(pipeline);
             (Err(unreadable.get().cloned().unwrap_or_else(|| NOTHING_RECORDED.to_string())), None)
         }
-        None => (pipeline.finish().map(|()| path.to_path_buf()).map_err(|e| failure_text(&e)), None),
+        None => (finish_recording(pipeline, path).map_err(|e| failure_text(&e)), None),
     }
 }
 
-fn tell_cut_short(why: &str) {
-    if crate::session::ending() {
-        return;
-    }
-    let text = cut_short_text(why);
-    std::thread::spawn(move || crate::convert::message_box(&text));
-}
-
-fn cut_short_text(why: &str) -> String {
-    format!("The recording stopped early because of an error. What was recorded until then is kept.\n\n{}", crate::sentence(why))
-}
-
-fn into_buffer(px: &[u8], used: &mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
-    match used.try_recv() {
-        Ok(mut buf) if buf.len() == px.len() => {
-            buf.copy_from_slice(px);
-            buf
-        }
-        _ => px.to_vec(),
-    }
+fn finish_recording(pipeline: crate::recfmt::Pipeline, path: &Path) -> Result<PathBuf> {
+    pipeline.finish()?;
+    Ok(keep(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 pub(crate) const NOTHING_RECORDED: &str = "nothing was recorded";
 
-fn guarded(path: &Path, encode: impl FnOnce() -> Result<PathBuf, String>) -> Result<PathBuf, String> {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode)).unwrap_or_else(|_| Err("the recorder stopped unexpectedly".to_string()));
-    if result.is_err() {
-        let _ = std::fs::remove_file(path);
+fn guarded(path: &Path, lock: File, encode: impl FnOnce() -> RecordingOutcome) -> RecordingOutcome {
+    let (result, warning) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(encode))
+        .unwrap_or_else(|_| (Err("the recorder stopped unexpectedly".to_string()), None));
+    let Err(error) = result else { return (result, warning) };
+    if let Some(saved) = recover_locked_file(path, lock) {
+        return (Ok(saved), Some(error));
     }
-    result
+    (Err(error), warning)
 }
 
 fn failure_text(e: &anyhow::Error) -> String {
@@ -300,120 +290,545 @@ pub fn ext_of(tmp: &Path) -> &'static str {
 }
 
 fn regular_dir(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.is_symlink())
+    fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && !m.is_symlink())
 }
 
 pub(crate) fn work_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("Snipping").join("tmp"))
-        .filter(|d| !std::fs::symlink_metadata(d).is_ok_and(|m| m.is_symlink() || !m.is_dir()) && std::fs::create_dir_all(d).is_ok() && regular_dir(d))
+        .filter(|d| !fs::symlink_metadata(d).is_ok_and(|m| m.is_symlink() || !m.is_dir()) && fs::create_dir_all(d).is_ok() && regular_dir(d))
         .unwrap_or_else(std::env::temp_dir)
 }
 
 pub fn clean_stale() -> Vec<PathBuf> {
-    let mut kept = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Snipping").join("tmp")).filter(|d| regular_dir(d)).map(|d| sweep(&d)).unwrap_or_default();
-    let temp = std::env::temp_dir();
-    if regular_dir(&temp) {
-        kept.extend(sweep(&temp));
+    let local = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Snipping").join("tmp"));
+    sweep_stale_dirs(local, &std::env::temp_dir(), sweep)
+}
+
+fn sweep_stale_dirs(local: Option<PathBuf>, temp: &Path, mut scan: impl FnMut(&Path) -> Vec<PathBuf>) -> Vec<PathBuf> {
+    let local = local.as_deref().filter(|dir| regular_dir(dir));
+    let mut kept = local.map(&mut scan).unwrap_or_default();
+    let same_dir = |d: &Path| d == temp || fs::canonicalize(d).ok().zip(fs::canonicalize(temp).ok()).is_some_and(|(a, b)| a == b);
+    if regular_dir(temp) && !local.is_some_and(same_dir) {
+        kept.extend(scan(temp));
     }
     kept
 }
 
 fn sweep(dir: &Path) -> Vec<PathBuf> {
-    let mut kept = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return kept;
-    };
     let own = std::process::id();
     let mut live = None;
+    sweep_orphans(dir, |pid| {
+        pid != own
+            && live
+                .get_or_insert_with(|| {
+                    let name = std::env::current_exe().ok()?.file_name()?.to_os_string();
+                    crate::shell_pkg::processes_named(&name).filter(|pids| pids.contains(&own))
+                })
+                .as_ref()
+                .is_some_and(|l| !l.contains(&pid))
+    })
+}
+
+fn sweep_orphans(dir: &Path, mut orphaned: impl FnMut(u32) -> bool) -> Vec<PathBuf> {
+    let mut kept = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return kept;
+    };
     for e in entries.flatten() {
-        let Some((pid, finished)) = rec_owner(&e.file_name().to_string_lossy()) else {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let Some((pid, kind)) = rec_owner(&name) else {
             continue;
         };
-        if e.file_type().is_ok_and(|t| t.is_file()) && pid != own && live.get_or_insert_with(|| running_copies(own)).as_ref().is_some_and(|l| !l.contains(&pid)) {
-            if finished {
-                kept.push(e.path());
-            } else {
-                let _ = std::fs::remove_file(e.path());
+        if !e.file_type().is_ok_and(|t| t.is_file()) || !orphaned(pid) {
+            continue;
+        }
+        let path = e.path();
+        match kind {
+            TempKind::Kept => kept.push(path),
+            TempKind::Estimate => {
+                let _ = fs::remove_file(path);
+            }
+            TempKind::Recording => kept.extend(recover_file(&path)),
+            TempKind::Mp4Recovery => {
+                let original = path.with_extension("part");
+                if let Ok(lock) = lock_recording(&original)
+                    && fs::symlink_metadata(&original).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                {
+                    if path.extension().is_some_and(|e| e == "first") {
+                        kept.extend(recover_locked_file(&original, lock));
+                        if fs::symlink_metadata(&path).is_ok() {
+                            let _ = remove_stage(&path);
+                        }
+                    } else {
+                        let _ = remove_stage(&path);
+                    }
+                }
+            }
+            TempKind::RecoverLock => {
+                let original = path.with_extension("part");
+                if fs::symlink_metadata(&original).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+                    let _ = lock_recording(&original);
+                }
             }
         }
     }
     kept
 }
 
-fn running_copies(own: u32) -> Option<Vec<u32>> {
-    let name = std::env::current_exe().ok()?.file_name()?.to_os_string();
-    crate::shell_pkg::processes_named(&name).filter(|pids| pids.contains(&own))
+enum TempKind {
+    Kept,
+    Estimate,
+    Recording,
+    Mp4Recovery,
+    RecoverLock,
 }
 
-fn rec_owner(name: &str) -> Option<(u32, bool)> {
-    let (rest, finished) = match name.strip_prefix("snipping-kept-") {
-        Some(rest) => (rest, true),
-        None => (name.strip_prefix("snipping-rec-").or_else(|| name.strip_prefix("snipping-estimate-"))?, false),
+fn rec_owner(name: &str) -> Option<(u32, TempKind)> {
+    let (kind, rest) = name.strip_prefix("snipping-")?.split_once('-')?;
+    let (pid, rest) = rest.split_once('-')?;
+    let (number, ext) = rest.split_once('.')?;
+    if !pid.as_bytes().first()?.is_ascii_digit() || !number.as_bytes().first()?.is_ascii_digit() {
+        return None;
+    }
+    let kind = match (kind, ext) {
+        ("kept", "gif" | "webp" | "mp4") => TempKind::Kept,
+        ("rec", "gif.part" | "webp.part" | "mp4.part") => TempKind::Recording,
+        ("rec", "mp4.frames" | "mp4.prefix" | "mp4.mux" | "mp4.first") => TempKind::Mp4Recovery,
+        ("rec", "gif.recover-lock" | "webp.recover-lock" | "mp4.recover-lock") => TempKind::RecoverLock,
+        ("estimate", ext) if crate::convert::Kind::from_extension(ext).is_some_and(|kind| kind.ext() == ext) => TempKind::Estimate,
+        _ => return None,
     };
-    Some((rest.split('-').next()?.parse().ok()?, finished))
+    let number: u128 = number.parse().ok()?;
+    if matches!(kind, TempKind::Estimate) && number > u128::from(u32::MAX) {
+        return None;
+    }
+    Some((pid.parse().ok()?, kind))
+}
+
+fn lock_recording(path: &Path) -> io::Result<File> {
+    let lock = path.with_extension("recover-lock");
+    let open = |create_new: bool| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(create_new)
+            .share_mode(0)
+            .access_mode(GENERIC_WRITE.0 | DELETE.0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&lock)
+    };
+    let file = match open(true) {
+        Ok(file) => file,
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&lock).is_ok_and(|m| m.is_file() && !m.is_symlink() && m.len() == 0) =>
+        {
+            open(false)?
+        }
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.is_symlink() {
+        return Err(io::Error::other("invalid lock file"));
+    }
+    Ok(file)
+}
+
+fn recover_file(path: &Path) -> Option<PathBuf> {
+    recover_locked_file(path, lock_recording(path).ok()?)
+}
+
+fn recover_locked_file(path: &Path, _lock: File) -> Option<PathBuf> {
+    let mp4 = ext_of(path) == "mp4";
+    let recovered = if matches!(check_recording(path, true), Ok(true)) {
+        if mp4 {
+            discard_first(path);
+        }
+        Ok(true)
+    } else if mp4 {
+        recover(path, false)
+    } else {
+        Ok(false)
+    };
+    if matches!(recovered, Ok(true)) {
+        return Some(keep(path).unwrap_or_else(|_| path.to_path_buf()));
+    }
+    if matches!(recovered, Ok(false)) && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        let _ = fs::remove_file(path);
+    }
+    None
+}
+
+fn check_recording(path: &Path, repair: bool) -> io::Result<bool> {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let mut file = File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("recording is not a regular file"));
+    }
+    let len = meta.len();
+    let gif = name.ends_with(".gif.part");
+    let end = if gif {
+        match gif_finalized(&mut file, len) {
+            Ok(true) => return Ok(true),
+            result if !repair => return result,
+            _ => {}
+        }
+        file.rewind()?;
+        gif_prefix(BufReader::new(&mut file))?
+    } else if name.ends_with(".webp.part") {
+        let (complete, end) = scan_webp(&mut file, len, repair)?;
+        if complete || !repair {
+            return Ok(complete);
+        }
+        end
+    } else if name.ends_with(".mp4.part") {
+        return finalized_mp4(&mut file, len);
+    } else {
+        return Err(io::Error::other("unknown recording format"));
+    };
+    if end == 0 {
+        return Ok(false);
+    }
+    file.rewind()?;
+    let folders = Folders::default();
+    let mut out = PartFile::new(path.to_path_buf(), Some(&folders));
+    let copied = io::copy(&mut file.take(end), &mut out)?;
+    if copied != end {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "recording changed during recovery"));
+    }
+    if gif {
+        out.write_all(&[0x3b])?;
+    } else {
+        let size = u32::try_from(end - 8).map_err(io::Error::other)?;
+        out.seek(SeekFrom::Start(4))?;
+        out.write_all(&size.to_le_bytes())?;
+    }
+    let times = meta.modified().ok().map(|at| fs::FileTimes::new().set_modified(at));
+    out.replace(times)?;
+    Ok(true)
+}
+
+fn gif_prefix(mut source: impl std::io::BufRead) -> io::Result<u64> {
+    use gif::streaming_decoder::{Block, Decoded, OutputBuffer, StreamingDecoder};
+    let mut scan = StreamingDecoder::new();
+    let (mut consumed, mut complete, mut stalled) = (0, 0, 0usize);
+    loop {
+        let input = source.fill_buf()?;
+        if input.is_empty() {
+            break;
+        }
+        let Ok((bytes, event)) = scan.update(input, &mut OutputBuffer::None) else {
+            break;
+        };
+        if bytes == 0 {
+            stalled += 1;
+            if stalled > 32 {
+                break;
+            }
+        } else {
+            stalled = 0;
+        }
+        source.consume(bytes);
+        consumed += bytes as u64;
+        match event {
+            Decoded::DataEnd => complete = consumed,
+            Decoded::BlockStart(Block::Trailer) => break,
+            _ => {}
+        }
+    }
+    Ok(complete)
+}
+
+struct RiffChunk {
+    kind: [u8; 4],
+    size: u64,
+    body: u64,
+    next: u64,
+}
+
+struct WebpReader<'a> {
+    file: io::BufReader<&'a mut File>,
+    offset: u64,
+}
+
+impl WebpReader<'_> {
+    fn read_at<const N: usize>(&mut self, at: u64) -> io::Result<[u8; N]> {
+        let mut bytes = [0; N];
+        let skip = at.checked_sub(self.offset).and_then(|bytes| i64::try_from(bytes).ok())
+            .ok_or_else(|| io::Error::other("invalid WebP chunk order"))?;
+        self.file.seek_relative(skip)?;
+        self.file.read_exact(&mut bytes)?;
+        self.offset = at + N as u64;
+        Ok(bytes)
+    }
+}
+
+fn riff_chunk(file: &mut WebpReader<'_>, at: u64, end: u64) -> io::Result<Option<RiffChunk>> {
+    if end - at < 8 {
+        return Ok(None);
+    }
+    let tag = file.read_at::<8>(at)?;
+    let size = u64::from(u32::from_le_bytes([tag[4], tag[5], tag[6], tag[7]]));
+    let body = at + 8;
+    Ok((size + size % 2 <= end - body).then(|| RiffChunk {
+        kind: [tag[0], tag[1], tag[2], tag[3]], size, body, next: body + size + size % 2,
+    }))
+}
+
+fn webp_picture_header(file: &mut WebpReader<'_>, chunk: &RiffChunk) -> io::Result<Option<(u32, u32)>> {
+    let lossy = &chunk.kind == b"VP8 ";
+    if chunk.size <= if lossy { 10 } else { 5 } {
+        return Ok(None);
+    }
+    let bytes = if lossy { file.read_at::<10>(chunk.body)?.to_vec() } else { file.read_at::<5>(chunk.body)?.to_vec() };
+    Ok(crate::anim::webp_picture_size(&bytes, lossy).filter(|&(w, h)| w != 0 && h != 0))
+}
+
+fn webp_frame(file: &mut WebpReader<'_>, chunk: &RiffChunk, (canvas_w, canvas_h): (u32, u32)) -> io::Result<bool> {
+    if chunk.size < 16 {
+        return Ok(false);
+    }
+    let header = file.read_at::<16>(chunk.body)?;
+    let (x, y) = (2 * le24(&header, 0), 2 * le24(&header, 3));
+    let (w, h) = (le24(&header, 6) + 1, le24(&header, 9) + 1);
+    if x + w > canvas_w || y + h > canvas_h {
+        return Ok(false);
+    }
+    let (mut at, end) = (chunk.body + 16, chunk.body + chunk.size);
+    let mut picture = false;
+    while at < end {
+        let Some(sub) = riff_chunk(file, at, end)? else { return Ok(false) };
+        if matches!(&sub.kind, b"VP8 " | b"VP8L") {
+            if picture || webp_picture_header(file, &sub)? != Some((w, h)) {
+                return Ok(false);
+            }
+            picture = true;
+        }
+        at = sub.next;
+    }
+    Ok(picture)
+}
+
+fn scan_webp(file: &mut File, len: u64, recover_partial: bool) -> io::Result<(bool, u64)> {
+    if len < 20 {
+        return Ok((false, 0));
+    }
+    file.rewind()?;
+    let file = &mut WebpReader { file: io::BufReader::with_capacity(4096, file), offset: 0 };
+    let header = file.read_at::<12>(0)?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WEBP" {
+        return Ok((false, 0));
+    }
+    let declared = u64::from(u32::from_le_bytes([header[4], header[5], header[6], header[7]])) + 8;
+    if declared != len && !recover_partial {
+        return Ok((false, 0));
+    }
+    let (mut at, mut last_frame) = (12, 0);
+    let (mut canvas, mut animated, mut anim_header, mut still) = (None, false, false, false);
+    while at < len {
+        let Some(chunk) = riff_chunk(file, at, len)? else { break };
+        match &chunk.kind {
+            b"VP8X" if at == 12 && chunk.size == 10 => {
+                let extended = file.read_at::<10>(chunk.body)?;
+                animated = extended[0] & 2 != 0;
+                canvas = Some((le24(&extended, 4) + 1, le24(&extended, 7) + 1));
+            }
+            b"ANIM" if animated && !anim_header && chunk.size == 6 => anim_header = true,
+            b"ANMF" if anim_header => {
+                let Some(size) = canvas else { break };
+                if !webp_frame(file, &chunk, size)? {
+                    break;
+                }
+                last_frame = chunk.next;
+            }
+            b"VP8 " | b"VP8L" if !animated && !still => {
+                let Some(picture) = webp_picture_header(file, &chunk)? else { break };
+                if canvas.is_some_and(|size| size != picture) {
+                    break;
+                }
+                still = true;
+            }
+            b"VP8X" | b"ANIM" | b"ANMF" | b"VP8 " | b"VP8L" => break,
+            _ => {}
+        }
+        at = chunk.next;
+    }
+    Ok((declared == len && at == len && (still || last_frame != 0), last_frame))
+}
+
+fn gif_finalized(f: &mut File, len: u64) -> io::Result<bool> {
+    if len < 14 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::End(-1))?;
+    let mut trailer = [0; 1];
+    f.read_exact(&mut trailer)?;
+    if trailer != [0x3b] {
+        return Ok(false);
+    }
+    f.rewind()?;
+    let mut options = gif::DecodeOptions::new();
+    options.skip_frame_decoding(true);
+    let mut reader = options.read_info(f).map_err(io::Error::other)?;
+    let mut seen_frame = false;
+    while reader.next_frame_info().map_err(io::Error::other)?.is_some() {
+        seen_frame = true;
+    }
+    Ok(seen_frame)
+}
+
+const MP4_BOX_LIMIT: usize = 1024;
+
+pub(crate) struct Mp4Box {
+    pub(crate) kind: [u8; 4],
+    pub(crate) body: u64,
+    pub(crate) end: u64,
+    pub(crate) to_eof: bool,
+}
+
+pub(crate) fn read_mp4_box(at: u64, end: u64, read: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>) -> io::Result<Option<Mp4Box>> {
+    let remaining = end.saturating_sub(at);
+    if remaining < 8 {
+        return Ok(None);
+    }
+    let mut header = [0; 8];
+    read(at, &mut header)?;
+    let size_field = u32::from_be_bytes(header[..4].try_into().unwrap());
+    let (size, header_len) = match size_field {
+        0 => (remaining, 8),
+        1 if remaining >= 16 => {
+            let mut large = [0; 8];
+            read(at + 8, &mut large)?;
+            (u64::from_be_bytes(large), 16)
+        }
+        n => (u64::from(n), 8),
+    };
+    Ok((size >= header_len && size <= remaining).then(|| Mp4Box {
+        kind: header[4..].try_into().unwrap(),
+        body: at + header_len,
+        end: at + size,
+        to_eof: size_field == 0,
+    }))
+}
+
+fn mp4_has_video(read: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>, mut at: u64, end: u64, path: &[[u8; 4]], budget: &mut usize) -> io::Result<bool> {
+    let Some((kind, rest)) = path.split_first() else {
+        if end - at < 24 {
+            return Ok(false);
+        }
+        let mut handler = [0; 4];
+        read(at + 8, &mut handler)?;
+        return Ok(&handler == b"vide");
+    };
+    while at < end {
+        *budget = budget.checked_sub(1).ok_or_else(|| io::Error::other("too many MP4 movie boxes to check"))?;
+        let Some(part) = read_mp4_box(at, end, read)? else { return Ok(false) };
+        if &part.kind == kind && mp4_has_video(read, part.body, part.end, rest, budget)? {
+            return Ok(true);
+        }
+        at = part.end;
+    }
+    Ok(false)
+}
+
+pub(crate) fn mp4_movie_has_video(f: &mut File, start: u64, end: u64) -> io::Result<bool> {
+    let mut budget = MP4_BOX_LIMIT;
+    mp4_has_video(&mut mp4_file_reader(f), start, end, &[*b"trak", *b"mdia", *b"hdlr"], &mut budget)
+}
+
+pub(crate) fn mp4_file_reader(f: &mut File) -> impl FnMut(u64, &mut [u8]) -> io::Result<()> + '_ {
+    let mut file = BufReader::new(f);
+    let mut position = None;
+    move |at, bytes| {
+        if let Some(skip) = position.and_then(|at_position| at.checked_sub(at_position)).filter(|&n| n <= file.buffer().len() as u64) {
+            file.consume(skip as usize);
+        } else {
+            file.seek(SeekFrom::Start(at))?;
+        }
+        file.read_exact(bytes)?;
+        position = Some(at + bytes.len() as u64);
+        Ok(())
+    }
+}
+
+fn finalized_mp4(f: &mut File, len: u64) -> io::Result<bool> {
+    let mut read = mp4_file_reader(f);
+    let (mut at, mut has_type, mut has_video, mut has_media) = (0, false, false, false);
+    let mut movie_budget = MP4_BOX_LIMIT;
+    for _ in 0..MP4_BOX_LIMIT {
+        let Some(part) = read_mp4_box(at, len, &mut read)? else { return Ok(false) };
+        if &part.kind == b"moof" {
+            return Ok(false);
+        }
+        if part.end > part.body {
+            match &part.kind {
+                b"ftyp" => has_type = true,
+                b"moov" if !has_video => has_video = mp4_has_video(&mut read, part.body, part.end, &[*b"trak", *b"mdia", *b"hdlr"], &mut movie_budget)?,
+                b"mdat" => has_media = true,
+                _ => {}
+            }
+        }
+        at = part.end;
+        if at == len {
+            return Ok(has_type && has_video && has_media);
+        }
+    }
+    Err(io::Error::other("too many MP4 boxes to check"))
 }
 
 struct Grabber {
-    screen: HDC,
-    mem: HDC,
+    dc: ScreenDc,
     bmp: HBITMAP,
     old: HGDIOBJ,
     bits: *mut c_void,
     area: [i32; 4],
+    buf_len: usize,
     pointer: u8,
     last_press: Option<Instant>,
+    privacy: Option<crate::privacy::Scanner>,
+    cursor_hotspot: Option<(isize, i32, i32)>,
 }
 
 impl Grabber {
-    fn new(area: [i32; 4], pointer: u8) -> Result<Self> {
-        unsafe {
-            let screen = GetDC(None);
-            if screen.is_invalid() {
-                bail!("GetDC failed");
-            }
-            let mem = CreateCompatibleDC(Some(screen));
-            if mem.is_invalid() {
-                ReleaseDC(None, screen);
-                bail!("CreateCompatibleDC failed");
-            }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: area[2],
-                    biHeight: -area[3],
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-            match bmp {
-                Ok(bmp) if !bits.is_null() => {
-                    let old = SelectObject(mem, HGDIOBJ(bmp.0));
-                    Ok(Self { screen, mem, bmp, old, bits, area, pointer, last_press: None })
-                }
-                _ => {
-                    let _ = DeleteDC(mem);
-                    ReleaseDC(None, screen);
-                    bail!("CreateDIBSection failed")
-                }
-            }
+    fn new(area: [i32; 4], pointer: u8, privacy: &crate::privacy::Settings) -> Result<Self> {
+        if area[2] <= 0 || area[3] <= 0 {
+            bail!("recording area has no size");
+        }
+        let buf_len = (area[2] as usize).checked_mul(area[3] as usize).and_then(|n| n.checked_mul(4)).ok_or_else(|| anyhow!("recording area too large"))?;
+        let dc = ScreenDc::new().map_err(anyhow::Error::msg)?;
+        let (bmp, bits) = make_dib(dc.mem, area[2], area[3]).ok_or_else(|| anyhow!("CreateDIBSection failed"))?;
+        let old = unsafe { SelectObject(dc.mem, HGDIOBJ(bmp.0)) };
+        Ok(Self { dc, bmp, old, bits, area, buf_len, pointer, last_press: None, privacy: crate::privacy::Scanner::new(privacy), cursor_hotspot: None })
+    }
+
+    fn set_privacy(&mut self, privacy: &crate::privacy::Settings) {
+        if !privacy.active() {
+            self.privacy = None;
+        } else if let Some(scan) = self.privacy.as_mut() {
+            scan.update(privacy);
+        } else {
+            self.privacy = crate::privacy::Scanner::new(privacy);
         }
     }
 
     fn grab(&mut self) -> Option<&[u8]> {
         let [x, y, w, h] = self.area;
         unsafe {
-            BitBlt(self.mem, 0, 0, w, h, Some(self.screen), x, y, SRCCOPY | CAPTUREBLT).ok()?;
+            let (mem, screen) = (self.dc.mem, self.dc.screen);
+            let blit = || BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT).is_ok();
+            let copied = match self.privacy.as_mut() {
+                Some(scan) => scan.run(mem, self.area, None, blit),
+                None => blit(),
+            };
+            if !copied {
+                return None;
+            }
             let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
             if self.pointer >= 1 && GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0 {
                 if self.pointer >= 2 {
                     let _ = GdiFlush();
-                    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
                     let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) as u16 & 0x8000 != 0);
                     if down {
                         self.last_press = Some(Instant::now());
@@ -421,25 +836,39 @@ impl Grabber {
                     if let Some(t) = self.last_press {
                         let age = t.elapsed().as_millis();
                         if age < CLICK_MS {
-                            let buf = std::slice::from_raw_parts_mut(self.bits as *mut u8, (w * h * 4) as usize);
+                            let buf = std::slice::from_raw_parts_mut(self.bits as *mut u8, self.buf_len);
                             highlight(buf, w as usize, h as usize, ci.ptScreenPos.x - x, ci.ptScreenPos.y - y, 1.0 - age as f32 / CLICK_MS as f32);
                         }
                     }
                 }
                 let icon = HICON(ci.hCursor.0);
-                let mut info = ICONINFO::default();
-                if GetIconInfo(icon, &mut info).is_ok() {
-                    let _ = DrawIconEx(self.mem, ci.ptScreenPos.x - info.xHotspot as i32 - x, ci.ptScreenPos.y - info.yHotspot as i32 - y, icon, 0, 0, 0, None, DI_NORMAL);
-                    if !info.hbmMask.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+                let key = ci.hCursor.0 as isize;
+                let hotspot = match self.cursor_hotspot {
+                    Some((k, hx, hy)) if k == key => Some((hx, hy)),
+                    _ => {
+                        let mut info = ICONINFO::default();
+                        if GetIconInfo(icon, &mut info).is_ok() {
+                            if !info.hbmMask.is_invalid() {
+                                let _ = DeleteObject(HGDIOBJ(info.hbmMask.0));
+                            }
+                            if !info.hbmColor.is_invalid() {
+                                let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
+                            }
+                            let h = (info.xHotspot as i32, info.yHotspot as i32);
+                            self.cursor_hotspot = Some((key, h.0, h.1));
+                            Some(h)
+                        } else {
+                            None
+                        }
                     }
-                    if !info.hbmColor.is_invalid() {
-                        let _ = DeleteObject(HGDIOBJ(info.hbmColor.0));
-                    }
+                };
+                if let Some((hx, hy)) = hotspot {
+                    let (px, py) = (ci.ptScreenPos.x - hx - x, ci.ptScreenPos.y - hy - y);
+                    let _ = DrawIconEx(self.dc.mem, px, py, icon, 0, 0, 0, None, DI_NORMAL);
                 }
             }
             let _ = GdiFlush();
-            Some(std::slice::from_raw_parts(self.bits as *const u8, (w * h * 4) as usize))
+            Some(std::slice::from_raw_parts(self.bits as *const u8, self.buf_len))
         }
     }
 }
@@ -447,10 +876,8 @@ impl Grabber {
 impl Drop for Grabber {
     fn drop(&mut self) {
         unsafe {
-            SelectObject(self.mem, self.old);
+            SelectObject(self.dc.mem, self.old);
             let _ = DeleteObject(HGDIOBJ(self.bmp.0));
-            let _ = DeleteDC(self.mem);
-            ReleaseDC(None, self.screen);
         }
     }
 }
@@ -474,33 +901,51 @@ fn highlight(buf: &mut [u8], w: usize, h: usize, cx: i32, cy: i32, strength: f32
     }
 }
 
-pub fn move_file(rec: &mut PathBuf, to: &Path) -> std::io::Result<()> {
-    if std::fs::rename(&*rec, to).is_ok() {
-        return Ok(());
-    }
-    copy_file(rec, to)
+pub enum SaveDestination {
+    Chosen { path: PathBuf, overwrite: bool },
+    Automatic(PathBuf),
 }
 
-fn copy_file(rec: &mut PathBuf, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
+impl SaveDestination {
+    pub fn automatic(dir: &Path, stem: &str, ext: &str) -> io::Result<Self> {
+        crate::convert::prepare_output_path(dir, stem, ext).map(Self::Automatic)
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Chosen { path, .. } | Self::Automatic(path) => path,
+        }
+    }
+
+    fn publish(&self, from: &Path) -> io::Result<PathBuf> {
+        match self {
+            Self::Chosen { path, overwrite: true } => std::fs::rename(from, path).map(|()| path.clone()),
+            Self::Chosen { path, overwrite: false } => rename_new(from, path).map(|()| path.clone()),
+            Self::Automatic(path) => rename_unique(from, path),
+        }
+    }
+}
+
+pub fn move_file(rec: &mut PathBuf, to: &SaveDestination) -> std::io::Result<PathBuf> {
+    match to.publish(rec) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists || matches!(to, SaveDestination::Chosen { overwrite: true, .. }) => copy_file(rec, to),
+        result => result,
+    }
+}
+
+fn copy_file(rec: &mut PathBuf, to: &SaveDestination) -> std::io::Result<PathBuf> {
     if let Ok(kept) = keep(rec) {
         *rec = kept;
     }
-    let open_link = windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0;
-    let copied = std::fs::OpenOptions::new().read(true).custom_flags(open_link).open(&*rec).and_then(|f| {
-        if f.metadata()?.file_type().is_symlink() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "recording source is a symbolic link"));
-        }
-        crate::convert::copy_atomic(f, to)
-    });
-    if let Err(e) = copied {
-        if std::fs::symlink_metadata(to).is_ok_and(|m| m.is_file() && m.len() == 0) {
-            let _ = std::fs::remove_file(to);
-        }
-        return Err(e);
+    let source = File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&*rec)?;
+    if source.metadata()?.file_type().is_symlink() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "recording source is a symbolic link"));
     }
-    let _ = std::fs::remove_file(&*rec);
-    Ok(())
+    let saved = copy_atomic(source, to.path(), |part| to.publish(part))?;
+    if !same_file(rec, &saved) {
+        let _ = fs::remove_file(&*rec);
+    }
+    Ok(saved)
 }
 
 pub fn keep(rec: &Path) -> std::io::Result<PathBuf> {
@@ -509,27 +954,7 @@ pub fn keep(rec: &Path) -> std::io::Result<PathBuf> {
         return Ok(rec.to_path_buf());
     }
     let kept = rec.with_file_name(format!("snipping-kept-{}", name.trim_start_matches("snipping-rec-").trim_end_matches(".part")));
-    std::fs::rename(rec, &kept).map(|()| kept)
-}
-
-pub fn claim_name(dir: &Path, stem: &str, ext: &str) -> std::io::Result<PathBuf> {
-    use std::io::{Error, ErrorKind};
-    use std::os::windows::fs::OpenOptionsExt;
-    let open_link = windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT.0;
-    if !dir.is_absolute() {
-        return Err(Error::new(ErrorKind::InvalidInput, "save folder must be an absolute path"));
-    }
-    std::fs::create_dir_all(dir)?;
-    for n in 0..10_000u32 {
-        let name = if n == 0 { format!("{stem}.{ext}") } else { format!("{stem}_{n}.{ext}") };
-        let path = dir.join(name);
-        match std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(open_link).open(&path) {
-            Ok(_) => return Ok(path),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(Error::other("no free file name"))
+    rename_new(rec, &kept).map(|()| kept)
 }
 
 pub struct Border {
@@ -552,7 +977,6 @@ pub fn set_border_hook(hook: BorderHook) {
 }
 
 unsafe extern "system" fn border_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR};
     let for_hook = match msg {
         WM_CAPTURECHANGED => lparam.0 != hwnd.0 as isize,
         _ => matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_SETCURSOR),
@@ -576,7 +1000,6 @@ impl Border {
     }
 
     pub fn move_to(&self, area: [i32; 4]) {
-        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos};
         unsafe {
             let _ = SetWindowPos(self.hwnd, None, area[0] - self.margin, area[1] - self.margin, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
@@ -587,15 +1010,10 @@ impl Border {
     }
 
     fn make(area: [i32; 4], rgb: [u8; 3], editable: bool) -> Option<Self> {
-        use std::sync::Once;
         static ONCE: Once = Once::new();
-        let hinst = unsafe { GetModuleHandleW(None) }.ok().map(|h| HINSTANCE(h.0))?;
-        ONCE.call_once(|| unsafe {
-            let wc = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(border_proc), hInstance: hinst, lpszClassName: w!("SnippingRecBorder"), ..Default::default() };
-            RegisterClassExW(&wc);
-        });
-        let style =
-            if editable { WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE } else { WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE };
+        let hinst = crate::menu::register_class(&ONCE, w!("SnippingRecBorder"), Some(border_proc), None, false)?;
+        let base = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+        let style = if editable { base } else { base | WS_EX_TRANSPARENT };
         let hwnd = unsafe { CreateWindowExW(style, w!("SnippingRecBorder"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None) }.ok()?;
         let border = Self { hwnd, margin: if editable { HANDLE_MARGIN } else { BORDER_MARGIN }, rgb, editable };
         border.draw(area)?;
@@ -611,25 +1029,16 @@ impl Border {
         if ww <= 0 || wh <= 0 {
             return None;
         }
-        let len = (ww as usize).checked_mul(wh as usize)?.checked_mul(4)?;
         let mut pix = Pixmap::new(ww as u32, wh as u32)?;
-        let mut paint = Paint::default();
-        paint.set_color_rgba8(self.rgb[0], self.rgb[1], self.rgb[2], 255);
-        paint.anti_alias = true;
         if self.editable {
             pix.fill(tiny_skia::Color::from_rgba8(0, 0, 0, 1));
         }
         let (lx, ly, lw, lh) = ((m - 3) as f32, (m - 3) as f32, (area[2] + 6) as f32, (area[3] + 6) as f32);
-        let ring = {
-            let mut pb = PathBuilder::new();
-            pb.push_rect(tiny_skia::Rect::from_xywh(lx, ly, lw, lh)?);
-            pb.finish()?
-        };
-        pix.stroke_path(&ring, &paint, &Stroke { width: 2.0, ..Default::default() }, Transform::identity(), None);
+        let ring = PathBuilder::from_rect(tiny_skia::Rect::from_xywh(lx, ly, lw, lh)?);
+        let p = paint(self.rgb, 255);
+        pix.stroke_p(&ring, &p, 2.0);
         if self.editable {
-            let mut fill = Paint::default();
-            fill.set_color_rgba8(255, 255, 255, 255);
-            fill.anti_alias = true;
+            let fill = paint([255, 255, 255], 255);
             let (xs, ys) = ([lx, lx + lw / 2.0, lx + lw], [ly, ly + lh / 2.0, ly + lh]);
             for (i, &x) in xs.iter().enumerate() {
                 for (j, &y) in ys.iter().enumerate() {
@@ -639,32 +1048,14 @@ impl Border {
                     let Some(dot) = PathBuilder::from_circle(x, y, 5.0) else {
                         continue;
                     };
-                    pix.fill_path(&dot, &fill, tiny_skia::FillRule::Winding, Transform::identity(), None);
-                    pix.stroke_path(&dot, &paint, &Stroke { width: 2.0, ..Default::default() }, Transform::identity(), None);
+                    pix.fill_p(&dot, &fill);
+                    pix.stroke_p(&dot, &p, 2.0);
                 }
             }
         }
-        unsafe {
-            let dc = CreateCompatibleDC(None);
-            if dc.is_invalid() {
-                return None;
-            }
-            let Some((bmp, bits)) = crate::menu::make_dib(dc, ww, wh) else {
-                let _ = DeleteDC(dc);
-                return None;
-            };
-            let old = SelectObject(dc, HGDIOBJ(bmp.0));
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, len);
-            crate::menu::rgba_to_bgra(dst, pix.data());
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
-            let pos = POINT { x: area[0] - m, y: area[1] - m };
-            let size = SIZE { cx: ww, cy: wh };
-            let src = POINT { x: 0, y: 0 };
-            let _ = UpdateLayeredWindow(self.hwnd, None, Some(&pos), Some(&size), Some(dc), Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
-            SelectObject(dc, old);
-            let _ = DeleteObject(HGDIOBJ(bmp.0));
-            let _ = DeleteDC(dc);
-        }
+        let pos = POINT { x: area[0] - m, y: area[1] - m };
+        let size = SIZE { cx: ww, cy: wh };
+        crate::menu::LayeredDib::new(ww, wh)?.present(self.hwnd, &pix, 255, Some((pos, size)));
         Some(())
     }
 }

@@ -1,109 +1,35 @@
-use crate::{
-    App, MenuAction, Sel, beep, config, dialogs, hwnd_of,
-    pin::{PendingPin, Pin, PinCmd, Place, size_ok, valid_image},
-};
-use crate::{
-    convert::{self, Format},
-    menu::{self, Entry},
-};
-use std::collections::HashMap;
+use crate::convert::{self, Kind};
+use crate::menu::{self, Entry};
+use crate::pin::{Pin, PinCmd, size_ok, valid_image};
+use crate::{App, MenuAction, beep, config, dialogs, hwnd_of};
+use std::ffi::c_void;
 use tray_icon::menu::MenuId;
-use winit::{
-    dpi::PhysicalSize,
-    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::ActiveEventLoop,
-    keyboard::{Key, NamedKey},
-    window::WindowId,
-};
-
-fn entry(actions: &mut HashMap<MenuId, MenuAction>, label: &str, win: WindowId, cmd: PinCmd) -> Entry {
-    let id = format!("pin{}", actions.len());
-    actions.insert(MenuId::new(&id), MenuAction::Pin(win, cmd));
-    Entry::item(id, label)
-}
+use windows::Win32::Foundation::*;
+use windows::Win32::System::{DataExchange::*, Memory::*};
+use windows::core::w;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key, NamedKey};
+use winit::window::WindowId;
 
 const CF_DIBV5: u32 = 17;
 const MAX_CLIPBOARD_BYTES: usize = 4 * 64 * 1024 * 1024 + 4096;
 const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 
-fn clipboard_picture() -> Option<(bool, Vec<u8>)> {
-    use windows::{
-        Win32::{
-            Foundation::HGLOBAL,
-            System::{
-                DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW},
-                Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-            },
-        },
-        core::w,
-    };
-    unsafe {
-        let open = (0..6).any(|i| {
-            if i > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            OpenClipboard(None).is_ok()
-        });
-        if !open {
-            return None;
+fn open_clipboard(tries: u32, wait_ms: u64) -> bool {
+    (0..tries).any(|i| {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms));
         }
-        let png = RegisterClipboardFormatW(w!("PNG"));
-        let found = if png != 0 && IsClipboardFormatAvailable(png).is_ok() { Some((true, png)) } else { IsClipboardFormatAvailable(CF_DIBV5).is_ok().then_some((false, CF_DIBV5)) };
-        let bytes = found.and_then(|(is_png, format)| {
-            let mem = HGLOBAL(GetClipboardData(format).ok()?.0);
-            let len = GlobalSize(mem);
-            let data = GlobalLock(mem) as *const u8;
-            if data.is_null() {
-                return None;
-            }
-            let bytes = if len > 0 && len <= MAX_CLIPBOARD_BYTES {
-                convert::pixel_capacity(len).ok().map(|mut bytes| {
-                    bytes.extend_from_slice(std::slice::from_raw_parts(data, len));
-                    bytes
-                })
-            } else {
-                None
-            };
-            let _ = GlobalUnlock(mem);
-            bytes.map(|b| (is_png, b))
-        });
-        let _ = CloseClipboard();
-        bytes
-    }
+        unsafe { OpenClipboard(None) }.is_ok()
+    })
 }
 
-fn alpha_dib(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    const HEADER: usize = 124;
-    let row = w as usize * 4;
-    let mut dib = crate::convert::pixel_buffer(HEADER + row * h as usize, 0u8).ok()?;
-    for (at, value) in [(0, HEADER as u32), (4, w), (8, h), (20, (row * h as usize) as u32), (40, 0x00ff_0000), (44, 0x0000_ff00), (48, 0x0000_00ff), (52, 0xff00_0000), (56, 0x7352_4742), (108, 4)] {
-        dib[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
-    }
-    dib[12..16].copy_from_slice(&[1, 0, 32, 0]);
-    for (y, src) in rgba.chunks_exact(row).take(h as usize).enumerate() {
-        let to = &mut dib[HEADER + (h as usize - 1 - y) * row..][..row];
-        for (d, s) in to.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
-            *d = [s[2], s[1], s[0], s[3]];
-        }
-    }
-    Some(dib)
-}
-
-fn clipboard_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    use image::{
-        ExtendedColorType, ImageEncoder,
-        codecs::png::{CompressionType, FilterType, PngEncoder},
-    };
-    let mut out = Vec::new();
-    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub).write_image(rgba, w, h, ExtendedColorType::Rgba8).ok()?;
-    Some(out)
-}
-
-struct Global(windows::Win32::Foundation::HGLOBAL);
+struct Global(HGLOBAL);
 
 impl Global {
     fn holding(bytes: &[u8]) -> Option<Self> {
-        use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
         unsafe {
             let mem = Self(GlobalAlloc(GMEM_MOVEABLE, bytes.len()).ok()?);
             let at = GlobalLock(mem.0) as *mut u8;
@@ -117,7 +43,6 @@ impl Global {
     }
 
     fn hand_over(self, format: u32) -> bool {
-        use windows::Win32::{Foundation::HANDLE, System::DataExchange::SetClipboardData};
         let mem = std::mem::ManuallyDrop::new(self);
         if unsafe { SetClipboardData(format, Some(HANDLE(mem.0.0))) }.is_ok() {
             return true;
@@ -130,37 +55,46 @@ impl Global {
 impl Drop for Global {
     fn drop(&mut self) {
         unsafe {
-            let _ = windows::Win32::Foundation::GlobalFree(Some(self.0));
+            let _ = GlobalFree(Some(self.0));
         }
     }
 }
 
-fn keep_off_cloud_clipboard() {
-    use windows::{Win32::System::DataExchange::RegisterClipboardFormatW, core::w};
-    let format = unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) };
-    if format != 0 && let Some(flag) = Global::holding(&0u32.to_le_bytes()) {
-        flag.hand_over(format);
+fn flip_bgra_rgba(src: &[u8], dst: &mut [u8], w: usize, h: usize, bottom_up: bool) {
+    let row = w * 4;
+    for (y, line) in src.chunks_exact(row).take(h).enumerate() {
+        let dy = if bottom_up { h - 1 - y } else { y };
+        for (to, from) in dst[dy * row..][..row].as_chunks_mut::<4>().0.iter_mut().zip(line.as_chunks::<4>().0) {
+            *to = [from[2], from[1], from[0], from[3]];
+        }
     }
 }
 
 pub(crate) fn put_picture_on_clipboard(w: u32, h: u32, rgba: &[u8]) -> Result<(), &'static str> {
-    use windows::{
-        Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW},
-        core::w,
-    };
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::{CompressionType, FilterType, PngEncoder}};
     if !valid_image(rgba, w, h) {
         return Err("the picture is not usable");
     }
-    let dib = alpha_dib(w, h, rgba).and_then(|dib| Global::holding(&dib)).ok_or("not enough memory for the picture")?;
-    let png = clipboard_png(w, h, rgba).and_then(|bytes| Global::holding(&bytes));
+    const HEADER: usize = 124;
+    let row = w as usize * 4;
+    let dib = convert::pixel_buffer(HEADER + row * h as usize, 0u8)
+        .ok()
+        .and_then(|mut dib| {
+            for (at, value) in [(0, HEADER as u32), (4, w), (8, h), (20, (row * h as usize) as u32), (40, 0x00ff_0000), (44, 0x0000_ff00), (48, 0x0000_00ff), (52, 0xff00_0000), (56, 0x7352_4742), (108, 4)] {
+                dib[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+            }
+            dib[12..16].copy_from_slice(&[1, 0, 32, 0]);
+            flip_bgra_rgba(rgba, &mut dib[HEADER..], w as usize, h as usize, true);
+            Global::holding(&dib)
+        })
+        .ok_or("not enough memory for the picture")?;
+    let mut png_bytes = Vec::new();
+    let png = PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, FilterType::Sub)
+        .write_image(rgba, w, h, ExtendedColorType::Rgba8)
+        .ok()
+        .and_then(|()| Global::holding(&png_bytes));
     let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-    let open = (0..10).any(|i| {
-        if i > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        unsafe { OpenClipboard(None) }.is_ok()
-    });
-    if !open {
+    if !open_clipboard(10, 20) {
         return Err("the clipboard is in use by another program");
     }
     let placed = unsafe { EmptyClipboard() }.is_ok() && dib.hand_over(CF_DIBV5);
@@ -168,7 +102,10 @@ pub(crate) fn put_picture_on_clipboard(w: u32, h: u32, rgba: &[u8]) -> Result<()
         png.hand_over(png_format);
     }
     if placed {
-        keep_off_cloud_clipboard();
+        let format = unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) };
+        if format != 0 && let Some(flag) = Global::holding(&0u32.to_le_bytes()) {
+            flag.hand_over(format);
+        }
     }
     unsafe {
         let _ = CloseClipboard();
@@ -184,102 +121,64 @@ fn rgba_of(decoder: impl image::ImageDecoder) -> Option<(Vec<u8>, u32, u32)> {
     Some((image::DynamicImage::from_decoder(decoder).ok()?.into_rgba8().into_raw(), w, h))
 }
 
-fn rgba_of_alpha_dib(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    const HEADER: usize = 124;
-    if dib.len() < HEADER {
-        return None;
-    }
-    let word = |at: usize| u32::from_le_bytes(dib[at..at + 4].try_into().unwrap());
-    let standard = matches!([word(40), word(44), word(48)], [0, 0, 0] | [0x00ff_0000, 0x0000_ff00, 0x0000_00ff]);
-    if word(0) != HEADER as u32 || dib[14..16] != [32, 0] || word(16) != 0 || word(32) != 0 || word(52) != 0xff00_0000 || !standard {
-        return None;
-    }
-    let (w, height) = (word(4) as i32, word(8) as i32);
-    let (w, h) = (u32::try_from(w).ok()?, height.unsigned_abs());
-    if !size_ok(w, h) {
-        return None;
-    }
-    let (row, rows) = (w as usize * 4, h as usize);
-    let pixels = dib[HEADER..].get(..row * rows)?;
-    let mut rgba = crate::convert::pixel_buffer(pixels.len(), 0u8).ok()?;
-    for (y, src) in pixels.chunks_exact(row).enumerate() {
-        let y = if height < 0 { y } else { rows - 1 - y };
-        for (to, from) in rgba[y * row..][..row].as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
-            to.copy_from_slice(&[from[2], from[1], from[0], from[3]]);
-        }
-    }
-    Some((rgba, w, h))
-}
-
-fn decode_clipboard(is_png: bool, data: Vec<u8>) -> Option<(Vec<u8>, u32, u32)> {
+pub(crate) fn clipboard_image() -> Option<(Vec<u8>, u32, u32)> {
     use image::codecs::bmp::BmpDecoder;
     use std::io::Cursor;
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if is_png { rgba_of(convert::png_decoder(Cursor::new(&data)).ok()?) } else { rgba_of_alpha_dib(&data).or_else(|| rgba_of(BmpDecoder::new_without_file_header(Cursor::new(&data)).ok()?)) }
+    let (is_png, data) = unsafe {
+        if !open_clipboard(6, 5) {
+            return None;
+        }
+        let png = RegisterClipboardFormatW(w!("PNG"));
+        let found = if png != 0 && IsClipboardFormatAvailable(png).is_ok() { Some((true, png)) } else { IsClipboardFormatAvailable(CF_DIBV5).is_ok().then_some((false, CF_DIBV5)) };
+        let bytes = found.and_then(|(is_png, format)| {
+            let mem = HGLOBAL(GetClipboardData(format).ok()?.0);
+            let len = GlobalSize(mem);
+            let data = GlobalLock(mem) as *const u8;
+            if data.is_null() {
+                return None;
+            }
+            let bytes = (len > 0 && len <= MAX_CLIPBOARD_BYTES)
+                .then(|| convert::pixel_capacity(len).ok())
+                .flatten()
+                .map(|mut bytes| {
+                    bytes.extend_from_slice(std::slice::from_raw_parts(data, len));
+                    bytes
+                });
+            let _ = GlobalUnlock(mem);
+            bytes.map(|b| (is_png, b))
+        });
+        let _ = CloseClipboard();
+        bytes
+    }?;
+    let (rgba, w, h) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if is_png {
+            return rgba_of(convert::png_decoder(Cursor::new(&data)).ok()?);
+        }
+        const HEADER: usize = 124;
+        if data.len() >= HEADER {
+            let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            let standard = matches!([word(40), word(44), word(48)], [0, 0, 0] | [0x00ff_0000, 0x0000_ff00, 0x0000_00ff]);
+            if word(0) == HEADER as u32 && data[14..16] == [32, 0] && matches!(word(16), 0 | 3) && word(32) == 0 && word(52) == 0xff00_0000 && standard {
+                let (w, height) = (word(4) as i32, word(8) as i32);
+                let (w, h) = (u32::try_from(w).ok()?, height.unsigned_abs());
+                if size_ok(w, h)
+                    && let Some(pixels) = data[HEADER..].get(..w as usize * 4 * h as usize)
+                    && let Ok(mut rgba) = convert::pixel_buffer(pixels.len(), 0u8)
+                {
+                    flip_bgra_rgba(pixels, &mut rgba, w as usize, h as usize, height >= 0);
+                    return Some((rgba, w, h));
+                }
+            }
+        }
+        rgba_of(BmpDecoder::new_without_file_header(Cursor::new(&data)).ok()?)
     }))
     .ok()
-    .flatten()
-}
-
-fn clipboard_image() -> Option<(Vec<u8>, u32, u32)> {
-    let (is_png, data) = clipboard_picture()?;
-    let (rgba, w, h) = decode_clipboard(is_png, data)?;
-    if !valid_image(&rgba, w, h) {
-        return None;
-    }
-    Some((rgba, w, h))
+    .flatten()?;
+    valid_image(&rgba, w, h).then_some((rgba, w, h))
 }
 
 impl App {
-    pub(crate) fn pin_selection(&mut self) {
-        self.finish_text();
-        let Some((w, h, rgba)) = self.selection_pixels() else {
-            return;
-        };
-        if !size_ok(w, h) {
-            beep();
-            return;
-        }
-        let at = self.selection_origin();
-        self.pending_pins.push(PendingPin { rgba, w, h, place: Place::At(at.0, at.1) });
-        self.end_capture();
-    }
-
-    pub(crate) fn selection_origin(&self) -> (i32, i32) {
-        match self.session.as_ref() {
-            Some(s) => match s.sel {
-                Sel::Done(r) => (s.frame.x + r[0] as i32, s.frame.y + r[1] as i32),
-                _ => (0, 0),
-            },
-            None => (0, 0),
-        }
-    }
-
-    pub(crate) fn paste_pin(&mut self) {
-        let at = {
-            use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
-            let mut p = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut p) };
-            (p.x, p.y)
-        };
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let _ = proxy.send_event(crate::UserEvent::PastePin(clipboard_image(), at));
-        });
-    }
-
-    pub(crate) fn pasted_pin(&mut self, image: Option<(Vec<u8>, u32, u32)>, at: (i32, i32)) {
-        let Some((rgba, w, h)) = image else {
-            beep();
-            return;
-        };
-        self.pending_pins.push(PendingPin { rgba, w, h, place: Place::Around(at.0, at.1) });
-    }
-
     pub(crate) fn flush_pins(&mut self, el: &ActiveEventLoop) {
-        if self.pending_pins.is_empty() {
-            return;
-        }
         for p in std::mem::take(&mut self.pending_pins) {
             match Pin::new(el, p) {
                 Ok(mut pin) => {
@@ -300,62 +199,42 @@ impl App {
         }
     }
 
-    pub(crate) fn toggle_pins_click_through(&mut self) {
-        self.pins_click_through = !self.pins_click_through;
-        let on = self.pins_click_through;
-        for p in &mut self.pins {
-            p.set_click_through(on);
+    fn end_pin(&mut self, index: usize, destroy: bool) {
+        if destroy {
+            self.pins.remove(index);
+        } else {
+            self.pins[index].set_hidden(true);
         }
-    }
-
-    pub(crate) fn destroy_all_pins(&mut self) {
-        self.pins.clear();
-        crate::mem::trim();
-    }
-
-    fn destroy_pin(&mut self, index: usize) {
-        self.pins.remove(index);
-        crate::mem::trim();
-    }
-
-    fn close_pin(&mut self, index: usize) {
-        self.pins[index].set_hidden(true);
         crate::mem::trim();
     }
 
     fn pin_context_menu(&mut self, index: usize) {
         let pin = &self.pins[index];
-        let win = pin.id();
+        let (win, (iw, ih, _), shadow, on_top) = (pin.id(), pin.image(), pin.shadow, pin.on_top);
         let Some(text) = self.text.clone() else {
             return;
         };
         let scale = pin.window.scale_factor() as f32;
-        let at = {
-            use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
-            let mut p = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut p) };
-            (p.x, p.y)
-        };
+        let at = menu::cursor();
         self.menu_actions.retain(|_, a| !matches!(a, MenuAction::Pin(..)));
         let actions = &mut self.menu_actions;
-        let mut e = |label: &str, cmd: PinCmd| entry(actions, label, win, cmd);
+        let mut e = |label: &str, cmd: PinCmd| {
+            let id = format!("pin{}", actions.len());
+            actions.insert(MenuId::new(&id), MenuAction::Pin(win, cmd));
+            Entry::item(id, label)
+        };
 
         let zoom = [25, 50, 75, 100, 150, 200, 300].map(|p| e(&format!("{p}%"), PinCmd::Zoom(p))).to_vec();
         let opacity = [100, 80, 60, 40].map(|p| e(&format!("{p}%"), PinCmd::Opacity(p))).to_vec();
-        let processing = vec![
-            e("Grayscale", PinCmd::Gray),
-            e("Invert colors", PinCmd::Invert),
-            e("Flip horizontally", PinCmd::FlipH),
-            e("Flip vertically", PinCmd::FlipV),
-            e("Rotate clockwise", PinCmd::RotateCw),
-            e("Rotate counter-clockwise", PinCmd::RotateCcw),
-        ];
+        let processing = [("Grayscale", PinCmd::Gray), ("Invert colors", PinCmd::Invert), ("Flip horizontally", PinCmd::FlipH), ("Flip vertically", PinCmd::FlipV), ("Rotate clockwise", PinCmd::RotateCw), ("Rotate counter-clockwise", PinCmd::RotateCcw)]
+            .map(|(l, c)| e(l, c))
+            .to_vec();
         let entries = vec![
             e("Copy image", PinCmd::Copy),
             e("Save image as\u{2026}", PinCmd::SaveAs),
             Entry::Sep,
-            e("Shadow", PinCmd::Shadow).checked(pin.shadow),
-            e("Always on top", PinCmd::OnTop).checked(pin.on_top),
+            e("Shadow", PinCmd::Shadow).checked(shadow),
+            e("Always on top", PinCmd::OnTop).checked(on_top),
             Entry::Sep,
             Entry::sub("Zoom", zoom),
             Entry::sub("Opacity", opacity),
@@ -368,21 +247,12 @@ impl App {
             e("Close", PinCmd::Close),
             e("Destroy", PinCmd::Destroy),
             Entry::Sep,
-            Entry::sub(pin.size_label(), vec![e("Reset to 100%", PinCmd::Zoom(100))]),
+            Entry::sub(format!("{iw} × {ih}"), vec![e("Reset to 100%", PinCmd::Zoom(100))]),
         ];
         let proxy = self.proxy.clone();
-        menu::show(at, entries, scale, self.config.theme.is_dark(), text, move |id| {
+        menu::show((at.x, at.y), entries, scale, self.config.theme.is_dark(), text, move |id| {
             let _ = proxy.send_event(crate::UserEvent::Menu(MenuId::new(id)));
         });
-    }
-
-    pub(crate) fn pin_convert(&mut self, el: &ActiveEventLoop, window: WindowId) {
-        let Some(i) = self.pins.iter().position(|p| p.id() == window) else {
-            return;
-        };
-        let (w, h, px) = self.pins[i].image();
-        let rgba = px.to_vec();
-        self.open_convert_pixels(el, rgba, w, h);
     }
 
     pub(crate) fn pin_command(&mut self, window: WindowId, cmd: PinCmd) {
@@ -391,16 +261,34 @@ impl App {
         };
         match cmd {
             PinCmd::Copy => self.copy_pin(i),
-            PinCmd::SaveAs => self.save_pin(i),
+            PinCmd::SaveAs => {
+                let stem = config::expand_name(&self.config.file_name, &config::now_stamp());
+                let owner = hwnd_of(&self.pins[i].window).map(|h| h.0 as isize);
+                let (w, h, px) = self.pins[i].image();
+                let px = px.to_vec();
+                std::thread::spawn(move || {
+                    const TYPES: [(Kind, &str); 4] = [(Kind::Png, "PNG (lossless)"), (Kind::Jpeg, "JPEG (high quality)"), (Kind::Webp, "WebP (lossless)"), (Kind::Ico, "Icon (up to 256 px)")];
+                    let owner = owner.map(|v| HWND(v as *mut c_void));
+                    let listed = TYPES.map(|(k, label)| (label, k.ext()));
+                    let Ok(Some((mut path, picked, overwrite))) = dialogs::save_formats_token(dialogs::new_token(), owner, &stem, &listed) else {
+                        return;
+                    };
+                    let kind = path.extension().and_then(|e| e.to_str()).and_then(Kind::from_extension).unwrap_or(TYPES[picked].0);
+                    let changed = crate::append_missing_extension(&mut path, kind.ext());
+                    let target = crate::SaveTarget::File { path, overwrite: overwrite && !changed };
+                    let mut params = convert::Params { lossless: kind == Kind::Webp, animation: kind == Kind::Gif, ..convert::Params::new(kind) };
+                    if kind == Kind::Jpeg {
+                        params.quality = 92;
+                    }
+                    crate::par::lower_priority();
+                    if convert::encode(&params, w, h, &px).and_then(|bytes| target.write(kind.ext(), &bytes).map_err(Into::into)).is_err() {
+                        crate::beep();
+                    }
+                });
+            }
             PinCmd::Convert => {}
-            PinCmd::Shadow => {
-                let on = !self.pins[i].shadow;
-                self.pins[i].set_shadow(on);
-            }
-            PinCmd::OnTop => {
-                let on = !self.pins[i].on_top;
-                self.pins[i].set_on_top(on);
-            }
+            PinCmd::Shadow => { let v = !self.pins[i].shadow; self.pins[i].set_shadow(v); }
+            PinCmd::OnTop => { let v = !self.pins[i].on_top; self.pins[i].set_on_top(v); }
             PinCmd::Zoom(p) => self.pins[i].set_zoom_percent(p),
             PinCmd::Opacity(p) => self.pins[i].set_opacity(p),
             PinCmd::Gray => self.pins[i].gray(),
@@ -415,8 +303,8 @@ impl App {
                 Ok(None) => Ok(None),
                 Err(e) => Err(format!("open image dialog: {e:#}")),
             }),
-            PinCmd::Close => self.close_pin(i),
-            PinCmd::Destroy => self.destroy_pin(i),
+            PinCmd::Close => self.end_pin(i, false),
+            PinCmd::Destroy => self.end_pin(i, true),
         }
     }
 
@@ -430,43 +318,7 @@ impl App {
         });
     }
 
-    const SAVE_TYPES: [Format; 4] = [Format::Png, Format::Jpeg(92), Format::WebpLossless, Format::Ico];
-
-    fn save_pin(&mut self, index: usize) {
-        let stem = config::expand_name(&self.config.file_name, &config::now_stamp());
-        let owner = hwnd_of(&self.pins[index].window).map(|h| h.0 as isize);
-        let (w, h, px) = self.pins[index].image();
-        let px = px.to_vec();
-        std::thread::spawn(move || {
-            let owner = owner.map(|v| windows::Win32::Foundation::HWND(v as *mut std::ffi::c_void));
-            let types = Self::SAVE_TYPES;
-            let listed: Vec<(&str, &str)> = types.iter().map(|f| (f.label(), f.ext())).collect();
-            let (mut path, picked) = match dialogs::save_formats(owner, &stem, &listed) {
-                Ok(Some(r)) => r,
-                Ok(None) => return,
-                Err(_) => return,
-            };
-            let typed = path.extension().and_then(|e| e.to_str()).and_then(Format::from_extension);
-            let format = match typed {
-                Some(f) => {
-                    if f.ext() == types[picked].ext() {
-                        types[picked]
-                    } else {
-                        f
-                    }
-                }
-                None => {
-                    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case(types[picked].ext())) {
-                        path = convert::with_added_extension(&path, types[picked].ext());
-                    }
-                    types[picked]
-                }
-            };
-            convert::convert_in_background(path, format, w, h, px);
-        });
-    }
-
-    fn replace_pin_in_background(&mut self, index: usize, pick: impl FnOnce(Option<windows::Win32::Foundation::HWND>) -> Result<Option<(Vec<u8>, u32, u32)>, String> + Send + 'static) {
+    fn replace_pin_in_background(&mut self, index: usize, pick: impl FnOnce(Option<HWND>) -> Result<Option<(Vec<u8>, u32, u32)>, String> + Send + 'static) {
         let pin = &mut self.pins[index];
         if std::mem::replace(&mut pin.replacing, true) {
             return;
@@ -474,30 +326,14 @@ impl App {
         let (win, owner) = (pin.id(), hwnd_of(&pin.window).map(|h| h.0 as isize));
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let owner = owner.map(|v| windows::Win32::Foundation::HWND(v as *mut std::ffi::c_void));
+            let owner = owner.map(|v| HWND(v as *mut c_void));
             let _ = proxy.send_event(crate::UserEvent::PinFile(win, pick(owner)));
         });
     }
 
-    pub(crate) fn pin_file_done(&mut self, window: WindowId, res: Result<Option<(Vec<u8>, u32, u32)>, String>) {
-        let Some(pin) = self.pins.iter_mut().find(|p| p.id() == window) else {
-            return;
-        };
-        pin.replacing = false;
-        match res {
-            Ok(Some((rgba, w, h))) => {
-                if !pin.set_image(rgba, w, h) {
-                    beep();
-                }
-            }
-            Ok(None) => {}
-            Err(_) => beep(),
-        }
-    }
-
     pub(crate) fn pin_event(&mut self, index: usize, ev: WindowEvent) {
         match ev {
-            WindowEvent::CloseRequested => self.close_pin(index),
+            WindowEvent::CloseRequested => self.end_pin(index, false),
             WindowEvent::RedrawRequested => self.pins[index].draw(),
             WindowEvent::Resized(_) => self.pins[index].resized(),
             WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
@@ -537,8 +373,8 @@ impl App {
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Right, .. } => self.pin_context_menu(index),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => match &event.logical_key {
-                Key::Named(NamedKey::Escape) if self.pins[index].hovered => self.close_pin(index),
-                Key::Named(NamedKey::Delete) if self.pins[index].hovered => self.destroy_pin(index),
+                Key::Named(NamedKey::Escape) if self.pins[index].hovered => self.end_pin(index, false),
+                Key::Named(NamedKey::Delete) if self.pins[index].hovered => self.end_pin(index, true),
                 Key::Character(c) if self.mods.control_key() && c.eq_ignore_ascii_case("c") => self.copy_pin(index),
                 _ => {}
             },

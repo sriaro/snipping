@@ -1,14 +1,20 @@
-use crate::{
-    convert::{Kind, Params},
-    theme::ThemeMode,
-};
+use crate::convert::{Kind, Params, write_atomic};
+use crate::par::lock;
+use crate::theme::ThemeMode;
+use crate::wide;
 use anyhow::{Result, anyhow};
-use std::path::PathBuf;
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW,
-};
+use global_hotkey::hotkey::{Code::{self, *}, HotKey, Modifiers};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{Error, ErrorKind, Read};
+use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use windows::Win32::Foundation::*;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::{Registry::*, SystemInformation::GetLocalTime, Time::*};
+use windows::Win32::UI::Shell::*;
 use windows::core::{PCWSTR, w};
 
 pub const DEFAULT_HOTKEY: &str = "ALT+F1";
@@ -76,6 +82,7 @@ pub struct Config {
     pub quality: u8,
     pub rec: crate::recfmt::Settings,
     pub convert: crate::convert_prefs::ConvertPrefs,
+    pub privacy: crate::privacy::Settings,
     pub unreadable: bool,
 }
 
@@ -111,16 +118,16 @@ pub fn options_string(st: &crate::annot::Style) -> String {
 
 pub fn apply_options(v: &str, st: &mut crate::annot::Style) -> bool {
     const LIMITS: [(u32, u32); 7] = [(1, 12), (1, 12), (0, 2), (0, 4), (0, 1), (0, 1), (0, 1)];
-    let parts: Vec<&str> = v.trim().split(',').collect();
-    if parts.len() != LIMITS.len() {
-        return false;
-    }
+    let mut parts = v.trim().split(',');
     let mut n = [0u32; 7];
-    for ((slot, part), (lo, hi)) in n.iter_mut().zip(&parts).zip(LIMITS) {
-        match part.trim().parse::<u32>() {
-            Ok(x) if (lo..=hi).contains(&x) => *slot = x,
+    for (slot, (lo, hi)) in n.iter_mut().zip(LIMITS) {
+        match parts.next().and_then(|part| part.trim().parse().ok()) {
+            Some(x) if (lo..=hi).contains(&x) => *slot = x,
             _ => return false,
         }
+    }
+    if parts.next().is_some() {
+        return false;
     }
     st.width = n[0];
     st.strength = n[1] as u8;
@@ -145,15 +152,14 @@ pub struct Stamp {
 }
 
 pub fn now_stamp() -> Stamp {
-    use windows::Win32::System::SystemInformation::GetLocalTime;
     stamp_of(&unsafe { GetLocalTime() })
 }
 
 pub fn stamp_at(filetime: u64) -> Option<Stamp> {
-    use windows::Win32::{
-        Foundation::{FILETIME, SYSTEMTIME},
-        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
-    };
+    stamp_at_tz(filetime, None)
+}
+
+fn stamp_at_tz(filetime: u64, tz: Option<*const DYNAMIC_TIME_ZONE_INFORMATION>) -> Option<Stamp> {
     if filetime == 0 {
         return None;
     }
@@ -161,17 +167,22 @@ pub fn stamp_at(filetime: u64) -> Option<Stamp> {
     let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
     unsafe {
         FileTimeToSystemTime(&at, &mut utc).ok()?;
-        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+        SystemTimeToTzSpecificLocalTimeEx(tz, &utc, &mut local).ok()?;
     }
     Some(stamp_of(&local))
 }
 
-fn stamp_of(t: &windows::Win32::Foundation::SYSTEMTIME) -> Stamp {
+fn stamp_of(t: &SYSTEMTIME) -> Stamp {
     Stamp { year: t.wYear, month: t.wMonth, day: t.wDay, hour: t.wHour, minute: t.wMinute, second: t.wSecond, millis: t.wMilliseconds }
 }
 
 pub fn expand_name(template: &str, t: &Stamp) -> String {
-    let mut out = String::new();
+    use std::fmt::Write;
+    let tokens = [
+        ("yyyy", t.year, 4), ("yy", t.year % 100, 2), ("MM", t.month, 2), ("dd", t.day, 2),
+        ("HH", t.hour, 2), ("mm", t.minute, 2), ("ss", t.second, 2), ("zzz", t.millis, 3),
+    ];
+    let mut out = String::with_capacity(template.len());
     for (i, part) in template.split('$').enumerate() {
         if i % 2 == 0 {
             out.push_str(part);
@@ -179,47 +190,29 @@ pub fn expand_name(template: &str, t: &Stamp) -> String {
         }
         let mut rest = part;
         while !rest.is_empty() {
-            let (text, len) = if rest.starts_with("yyyy") {
-                (format!("{:04}", t.year), 4)
-            } else if rest.starts_with("yy") {
-                (format!("{:02}", t.year % 100), 2)
-            } else if rest.starts_with("MM") {
-                (format!("{:02}", t.month), 2)
-            } else if rest.starts_with("dd") {
-                (format!("{:02}", t.day), 2)
-            } else if rest.starts_with("HH") {
-                (format!("{:02}", t.hour), 2)
-            } else if rest.starts_with("mm") {
-                (format!("{:02}", t.minute), 2)
-            } else if rest.starts_with("ss") {
-                (format!("{:02}", t.second), 2)
-            } else if rest.starts_with("zzz") {
-                (format!("{:03}", t.millis), 3)
+            if let Some((tail, value, width)) = tokens.iter().find_map(|&(key, value, width)| {
+                rest.strip_prefix(key).map(|tail| (tail, value, width))
+            }) {
+                let _ = write!(out, "{value:0width$}");
+                rest = tail;
             } else {
                 let c = rest.chars().next().unwrap();
-                (c.to_string(), c.len_utf8())
-            };
-            out.push_str(&text);
-            rest = &rest[len..];
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
         }
     }
-    let cleaned: String = out.chars().map(|c| if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() { '_' } else { c }).collect();
-    let cleaned = cleaned.trim().chars().take(120).collect::<String>();
-    let cleaned = cleaned.trim_end_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
-    if cleaned.trim().is_empty() {
-        return expand_name(DEFAULT_FILE_NAME, t);
-    }
-    let base = cleaned.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-    let device = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (base.len() == 4 && (base.starts_with("COM") || base.starts_with("LPT")) && base.as_bytes()[3].is_ascii_digit());
-    if device { format!("_{cleaned}") } else { cleaned }
+    let out = crate::convert::sanitize_stem(out, |name| {
+        name.char_indices().nth(120).map_or(name.len(), |(index, _)| index)
+    });
+    if out.is_empty() { expand_name(DEFAULT_FILE_NAME, t) } else { out }
 }
 
 const LOCATION_FILE: &str = "Snipping.location";
 const MAX_SETTINGS_BYTES: u64 = 1 << 20;
 
-fn read_settings(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> {
-    use std::io::{Error, ErrorKind, Read};
-    let file = std::fs::File::open(path)?;
+fn read_settings(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
     let oversized = || Error::new(ErrorKind::InvalidData, "the settings file is too large");
     if file.metadata()?.len() > MAX_SETTINGS_BYTES {
         return Err(oversized());
@@ -232,38 +225,47 @@ fn read_settings(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> 
     Ok(bytes)
 }
 
+fn read_settings_if_present(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match read_settings(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(PathBuf::from)
 }
 
-fn writable(dir: &std::path::Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+fn writable(dir: &Path) -> bool {
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-    if std::fs::create_dir_all(dir).is_err() {
+    if fs::create_dir_all(dir).is_err() {
         return false;
     }
     let pid = std::process::id();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     for n in 0..8 {
         let probe = dir.join(format!(".snipping-write-test-{pid}-{now}-{n}"));
-        let opened = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&probe);
+        let opened = fs::OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_DELETE).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&probe);
         match opened {
             Ok(f) => {
-                let _ = std::fs::remove_file(&probe);
+                let _ = fs::remove_file(&probe);
                 drop(f);
                 return true;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(_) => return false,
         }
     }
     false
 }
 
-fn location_at(path: &std::path::Path) -> Option<PathBuf> {
-    let text = String::from_utf8(read_settings(path).ok()?).ok()?;
-    let line = text.lines().next()?.trim();
+fn location_at(path: &Path) -> Option<PathBuf> {
+    parse_location(&read_settings(path).ok()?)
+}
+
+fn parse_location(bytes: &[u8]) -> Option<PathBuf> {
+    let line = std::str::from_utf8(bytes).ok()?.lines().next()?.trim();
     if line.chars().any(char::is_control) {
         return None;
     }
@@ -271,7 +273,7 @@ fn location_at(path: &std::path::Path) -> Option<PathBuf> {
     dir.is_absolute().then_some(dir)
 }
 
-fn resolved_dir(path: &std::path::Path) -> Option<PathBuf> {
+fn resolved_dir(path: &Path) -> Option<PathBuf> {
     let mut path = std::path::absolute(path).ok()?;
     let mut rest = Vec::new();
     loop {
@@ -286,7 +288,7 @@ fn resolved_dir(path: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
-fn settings_folder_allowed(dir: &std::path::Path, beside: &std::path::Path) -> bool {
+fn settings_folder_allowed(dir: &Path, beside: &Path) -> bool {
     if !dir.is_absolute() {
         return false;
     }
@@ -304,154 +306,144 @@ fn settings_folder_allowed(dir: &std::path::Path, beside: &std::path::Path) -> b
     }
 }
 
-fn custom_dir() -> Option<PathBuf> {
-    location_at(&default_dir()?.join(LOCATION_FILE))
+fn custom_dir(home: &Path) -> Option<PathBuf> {
+    location_at(&home.join(LOCATION_FILE))
 }
 
-fn find_dir() -> Option<PathBuf> {
-    let beside = exe_dir();
-    custom_dir().filter(|d| beside.as_ref().is_some_and(|exe| settings_folder_allowed(d, exe)) && d.is_dir() && writable(d)).or_else(default_dir)
+fn find_dir(
+    beside: Option<&Path>, home: Option<&Path>, requested: Option<&Path>,
+) -> (Option<PathBuf>, bool) {
+    let dir = requested.filter(|d| beside.is_some_and(|exe| settings_folder_allowed(d, exe)) && d.is_dir() && writable(d)).or(home);
+    (dir.map(Path::to_path_buf), dir.is_some() && dir == requested)
 }
 
 fn legacy_appdata_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(PathBuf::from).map(|dir| dir.join("Snipping"))
 }
 
-fn default_dir() -> Option<PathBuf> {
-    let beside = exe_dir()?;
+fn default_dir(beside: &Path) -> Option<PathBuf> {
     let dir = beside.join("data");
-    settings_folder_allowed(&dir, &beside).then_some(dir)
+    settings_folder_allowed(&dir, beside).then_some(dir)
 }
 
-fn copy_settings_once(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
-    use std::{
-        io::Write,
-        os::windows::ffi::OsStrExt,
-        sync::atomic::{AtomicU32, Ordering},
-    };
-    use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    match read_settings(path) {
-        Ok(existing) if existing == bytes => return Ok(()),
-        Ok(_) => {
-            return Err(anyhow!("different settings already exist at {}", path.display()));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let name = path.file_name().ok_or_else(|| anyhow!("no settings file name"))?.to_string_lossy();
-    let temporary = path.with_file_name(format!(".{name}.migrate-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-    let result = (|| -> Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        let from: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
-        let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_WRITE_THROUGH)? };
-        Ok(())
-    })();
-    let _ = std::fs::remove_file(temporary);
-    if result.is_err() && read_settings(path).is_ok_and(|existing| existing == bytes) {
-        return Ok(());
-    }
-    result
-}
-
-fn clean_legacy_file(path: &std::path::Path, folder: Option<&std::path::Path>) {
-    let _ = std::fs::remove_file(path);
-    if let Some(folder) = folder {
-        let _ = std::fs::remove_dir(folder);
-    }
-}
-
-fn migrate_settings(home: &std::path::Path, beside: &std::path::Path) -> Result<()> {
-    migrate_settings_from(home, beside, legacy_appdata_dir().as_deref())
-}
-
-fn migrate_settings_from(home: &std::path::Path, beside: &std::path::Path, legacy: Option<&std::path::Path>) -> Result<()> {
-    if !settings_folder_allowed(home, beside) {
-        return Err(anyhow!("the settings folder must not be inside the application folder (except its data folder)"));
-    }
-    let pointer = home.join(LOCATION_FILE);
-    if pointer.try_exists()? {
-        if read_settings(&pointer)?.iter().all(u8::is_ascii_whitespace) {
-            let _ = std::fs::remove_file(&pointer);
-        }
-        return Ok(());
-    }
-    let old_pointers = [legacy.map(|dir| dir.join(LOCATION_FILE)), Some(beside.join(LOCATION_FILE))];
-    for old_pointer in old_pointers.into_iter().flatten() {
-        if !old_pointer.try_exists()? {
-            continue;
-        }
-        let bytes = read_settings(&old_pointer)?;
-        let old_home = old_pointer.parent().ok_or_else(|| anyhow!("no settings folder"))?;
-        let folder = legacy.filter(|dir| *dir == old_home);
-        if location_at(&old_pointer).as_ref().is_some_and(|dir| settings_folder_allowed(dir, beside)) {
-            copy_settings_once(&pointer, &bytes)?;
-            clean_legacy_file(&old_pointer, folder);
-            clean_legacy_file(&old_home.join("config.txt"), folder);
+fn copy_settings_once(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(existing) = read_settings_if_present(path)? {
+        if existing == bytes {
             return Ok(());
         }
-        match read_settings(old_home.join("config.txt")) {
-            Ok(settings) => copy_settings_once(&home.join("config.txt"), &settings)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        return Err(anyhow!("different settings already exist at {}", path.display()));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let part = crate::convert::write_part(path, bytes, None)?;
+    let (from, to) = (crate::wide(&part), crate::wide(path));
+    let result = unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_WRITE_THROUGH) };
+    if result.is_err() {
+        let _ = fs::remove_file(part);
+        if read_settings(path).is_ok_and(|existing| existing == bytes) {
+            return Ok(());
         }
+    }
+    result.map_err(Into::into)
+}
+
+fn remove_copied_settings(path: &Path, expected: &[u8]) {
+    if read_settings(path).is_ok_and(|bytes| bytes == expected) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn first_settings<'a>(directories: impl Iterator<Item = &'a Path>, name: &str) -> Result<Option<(&'a Path, Vec<u8>)>> {
+    for dir in directories {
+        if let Some(bytes) = read_settings_if_present(&dir.join(name))? {
+            return Ok(Some((dir, bytes)));
+        }
+    }
+    Ok(None)
+}
+
+const BAD_DIR: &str = "the settings folder must not be inside the application folder (except its data folder)";
+
+fn migrate_settings_from(home: &Path, beside: &Path, legacy: Option<&Path>) -> Result<Option<PathBuf>> {
+    if !settings_folder_allowed(home, beside) {
+        return Err(anyhow!(BAD_DIR));
+    }
+    let pointer = home.join(LOCATION_FILE);
+    if let Some(bytes) = read_settings_if_present(&pointer)? {
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            remove_copied_settings(&pointer, &bytes);
+            return Ok(None);
+        }
+        return Ok(parse_location(&bytes));
+    }
+
+    let directories = [legacy, Some(beside)].into_iter().flatten();
+    let old_pointer = first_settings(directories.clone(), LOCATION_FILE)?;
+    let from = match &old_pointer {
+        Some((dir, _)) => Some((*dir, read_settings_if_present(&dir.join("config.txt"))?)),
+        None => first_settings(directories, "config.txt")?.map(|(dir, bytes)| (dir, Some(bytes))),
+    };
+    let Some((source, config)) = from else { return Ok(None) };
+    let requested = old_pointer.as_ref().and_then(|(_, bytes)| parse_location(bytes));
+    let points_to_custom = requested.as_deref().is_some_and(|dir| settings_folder_allowed(dir, beside));
+    let fallback = home.join("config.txt");
+    let preserve_default = points_to_custom || old_pointer.is_none();
+    if let Some(bytes) = &config
+        && (!preserve_default || read_settings_if_present(&fallback)?.is_none())
+    {
+        copy_settings_once(&fallback, bytes)?;
+    }
+    if let Some((dir, bytes)) = old_pointer {
         if bytes.iter().any(|byte| !byte.is_ascii_whitespace()) {
             copy_settings_once(&pointer, &bytes)?;
         }
-        clean_legacy_file(&old_home.join("config.txt"), folder);
-        clean_legacy_file(&old_pointer, folder);
-        return Ok(());
+        remove_copied_settings(&dir.join(LOCATION_FILE), &bytes);
     }
-    let sources = [legacy.map(|dir| dir.join("config.txt")), Some(beside.join("config.txt"))];
-    for source in sources.into_iter().flatten() {
-        match read_settings(&source) {
-            Ok(settings) => {
-                copy_settings_once(&home.join("config.txt"), &settings)?;
-                let folder = legacy.filter(|dir| source.parent() == Some(*dir));
-                clean_legacy_file(&source, folder);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    if !points_to_custom
+        && let Some(bytes) = config
+        && read_settings(&fallback).is_ok_and(|saved| saved == bytes)
+        && source.canonicalize().ok().zip(home.canonicalize().ok()).is_some_and(|(source, home)| source != home)
+    {
+        remove_copied_settings(&source.join("config.txt"), &bytes);
+        if legacy == Some(source) {
+            let _ = fs::remove_dir(source);
         }
     }
-    Ok(())
+    Ok(requested)
 }
 
 static DIR: std::sync::Mutex<Option<(Option<PathBuf>, bool)>> = std::sync::Mutex::new(None);
 
 fn known_dir() -> (Option<PathBuf>, bool) {
-    let mut slot = DIR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = crate::par::lock(&DIR);
     slot.get_or_insert_with(|| {
-        let found = find_dir();
-        let custom = found.is_some() && found == custom_dir();
-        (found, custom)
+        let beside = exe_dir();
+        let home = beside.as_deref().and_then(default_dir);
+        let requested = home.as_deref().and_then(custom_dir);
+        find_dir(beside.as_deref(), home.as_deref(), requested.as_deref())
     })
     .clone()
-}
-
-fn forget_dir() {
-    *DIR.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub fn config_dir() -> Option<PathBuf> {
     known_dir().0
 }
 
+fn legacy_roots(home: Option<&Path>, beside: Option<&Path>) -> [Option<PathBuf>; 2] {
+    if home.is_some_and(|h| h.join(LOCATION_FILE).exists()) {
+        return [None, None];
+    }
+    [legacy_appdata_dir(), beside.map(Path::to_path_buf)]
+}
+
 pub fn saved_theme() -> ThemeMode {
-    let home = default_dir();
-    let legacy_custom = home
-        .as_ref()
-        .filter(|d| !d.join(LOCATION_FILE).exists())
-        .and_then(|_| [legacy_appdata_dir().map(|d| d.join(LOCATION_FILE)), exe_dir().map(|d| d.join(LOCATION_FILE))].into_iter().flatten().find_map(|pointer| location_at(&pointer)));
-    let places = [custom_dir(), legacy_custom, home].into_iter().flatten().map(|d| d.join("config.txt")).chain(legacy_config_path());
+    let beside = exe_dir();
+    let home = beside.as_deref().and_then(default_dir);
+    let legacy = legacy_roots(home.as_deref(), beside.as_deref());
+    let legacy_custom = legacy.iter().flatten().find_map(|d| location_at(&d.join(LOCATION_FILE)));
+    let requested = home.as_deref().and_then(custom_dir);
+    let places = [requested.as_deref(), legacy_custom.as_deref(), home.as_deref(), legacy[0].as_deref(), legacy[1].as_deref()].into_iter().flatten().map(|d| d.join("config.txt"));
     let Some(bytes) = places.into_iter().find_map(|p| read_settings(p).ok()) else {
         return ThemeMode::System;
     };
@@ -462,73 +454,45 @@ pub fn config_dir_is_custom() -> bool {
     known_dir().1
 }
 
-fn config_path() -> Option<PathBuf> {
-    Some(config_dir()?.join("config.txt"))
-}
-
-fn legacy_config_path() -> Option<PathBuf> {
-    if default_dir().is_some_and(|home| home.join(LOCATION_FILE).exists()) {
-        return None;
-    }
-    [legacy_appdata_dir().map(|dir| dir.join("config.txt")), exe_dir().map(|dir| dir.join("config.txt"))].into_iter().flatten().find(|path| path.exists())
-}
-
 const UNREADABLE: &str = "file or folder was unavailable at start; restart Snipping";
 
-fn read_retrying(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let mut res = read_settings(path);
-    for _ in 0..3 {
-        if res.as_ref().is_err_and(|e| !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData)) {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            res = read_settings(path);
-        }
-    }
-    res
-}
-
-pub fn set_config_dir(dir: Option<&std::path::Path>, cfg: &Config) -> Result<()> {
+pub fn set_config_dir(dir: Option<&Path>, cfg: &Config) -> Result<()> {
     if cfg.unreadable {
         return Err(anyhow!(UNREADABLE));
     }
     let exe = exe_dir().ok_or_else(|| anyhow!("no exe folder"))?;
     if dir.is_some_and(|dir| !settings_folder_allowed(dir, &exe)) {
-        return Err(anyhow!("the settings folder must not be inside the application folder (except its data folder)"));
+        return Err(anyhow!(BAD_DIR));
     }
-    let home = default_dir().ok_or_else(|| anyhow!("no settings folder"))?;
-    move_settings(&home.join(LOCATION_FILE), dir, Some(home.clone()), cfg)?;
-    forget_dir();
-    Ok(())
-}
-
-fn move_settings(pointer: &std::path::Path, dir: Option<&std::path::Path>, home: Option<PathBuf>, cfg: &Config) -> Result<()> {
+    let home = default_dir(&exe).ok_or_else(|| anyhow!("no settings folder"))?;
     let folder = match dir {
         Some(d) if d.is_absolute() && writable(d) => d.to_path_buf(),
         Some(d) => return Err(anyhow!("can't write to {}", d.display())),
-        None => home.ok_or_else(|| anyhow!("no settings folder"))?,
+        None => home.clone(),
     };
     cfg.save_to(&folder.join("config.txt"))?;
+    let pointer = home.join(LOCATION_FILE);
     match dir {
         Some(d) => {
             if let Some(parent) = pointer.parent() {
-                std::fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent)?;
             }
-            crate::convert::write_atomic(pointer, d.display().to_string().as_bytes())?;
+            write_atomic(&pointer, d.display().to_string().as_bytes())?;
         }
-        None => match std::fs::remove_file(pointer) {
+        None => match fs::remove_file(&pointer) {
             Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         },
     }
+    *lock(&DIR) = None;
     Ok(())
 }
 
 pub fn default_save_dir() -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    use windows::Win32::UI::Shell::{FOLDERID_Pictures, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
     let known = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) }.ok().map(|p| unsafe {
-        let path = PathBuf::from(std::ffi::OsString::from_wide(p.as_wide()));
-        windows::Win32::System::Com::CoTaskMemFree(Some(p.as_ptr() as *const _));
+        let path = PathBuf::from(OsString::from_wide(p.as_wide()));
+        CoTaskMemFree(Some(p.as_ptr() as *const _));
         path
     });
     known
@@ -545,134 +509,122 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let migrated = match (default_dir(), exe_dir()) {
-            (Some(home), Some(beside)) => migrate_settings(&home, &beside),
-            _ => Err(anyhow!("no settings folder")),
+        let beside = exe_dir();
+        let home = beside.as_deref().and_then(default_dir);
+        let (requested, migration_failed) = match home.as_deref().zip(beside.as_deref()) {
+            Some((home, beside)) => match migrate_settings_from(home, beside, legacy_appdata_dir().as_deref()) {
+                Ok(requested) => (requested, false),
+                Err(_) => (custom_dir(home), true),
+            },
+            None => (None, true),
         };
-        forget_dir();
-        let stranded = custom_dir().filter(|_| !config_dir_is_custom());
-        let (mut cfg, first_run) = Self::read_from(config_path(), stranded, legacy_config_path());
-        cfg.unreadable |= migrated.is_err();
-        if first_run && !cfg.unreadable && config_path().is_some_and(|path| !path.exists()) {
+        let (dir, custom) = find_dir(beside.as_deref(), home.as_deref(), requested.as_deref());
+        let primary = dir.as_ref().map(|dir| dir.join("config.txt"));
+        let stranded = requested.as_deref().filter(|_| !custom);
+        *lock(&DIR) = Some((dir, custom));
+        let (bytes, unreadable, first_run) = if let Some(dir) = stranded {
+            let bytes = read_settings(dir.join("config.txt")).ok().or_else(|| primary.as_deref().and_then(|p| read_settings(p).ok()));
+            (bytes, true, false)
+        } else {
+            let retried = primary.as_deref().map(|p| {
+                for _ in 0..3 {
+                    match read_settings(p) {
+                        Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                        }
+                        result => return result,
+                    }
+                }
+                read_settings(p)
+            });
+            match retried {
+                Some(Ok(bytes)) => (Some(bytes), false, false),
+                Some(Err(e)) if e.kind() != ErrorKind::NotFound => (None, true, false),
+                _ => match legacy_roots(home.as_deref(), beside.as_deref()).into_iter().flatten().map(|d| d.join("config.txt")).find(|p| p.exists()).map(read_settings) {
+                    Some(Ok(bytes)) => (Some(bytes), false, true),
+                    Some(Err(e)) => (None, e.kind() != ErrorKind::NotFound, true),
+                    None => (None, false, true),
+                },
+            }
+        };
+        let mut cfg = Self::parse(&bytes.as_deref().map(text_of).unwrap_or_default());
+        cfg.unreadable = unreadable | migration_failed;
+        if first_run && !cfg.unreadable && primary.is_some_and(|path| !path.exists()) {
             let _ = cfg.save();
         }
         cfg
     }
 
-    fn read_from(primary: Option<PathBuf>, stranded: Option<PathBuf>, legacy: Option<PathBuf>) -> (Self, bool) {
-        if let Some(dir) = stranded {
-            let bytes = read_settings(dir.join("config.txt")).ok().or_else(|| primary.and_then(|p| read_settings(p).ok()));
-            let mut cfg = Self::parse(&bytes.map(|b| text_of(&b)).unwrap_or_default());
-            cfg.unreadable = true;
-            return (cfg, false);
-        }
-        let primary = primary.map(|p| read_retrying(&p));
-        let first_run = match &primary {
-            Some(Ok(_)) => false,
-            Some(Err(e)) => e.kind() == std::io::ErrorKind::NotFound,
-            None => true,
-        };
-        let mut unreadable = matches!(primary, Some(Err(_))) && !first_run;
-        let bytes = match primary {
-            Some(Ok(b)) => Some(b),
-            _ if first_run => match legacy.map(read_settings) {
-                Some(Ok(b)) => Some(b),
-                Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
-                    unreadable = true;
-                    None
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        let mut cfg = Self::parse(&bytes.map(|b| text_of(&b)).unwrap_or_default());
-        cfg.unreadable = unreadable;
-        (cfg, first_run)
-    }
-
     fn parse(text: &str) -> Self {
         let mut cfg = Self {
-            hotkeys: [DEFAULT_HOTKEY.to_string(), String::new(), String::new(), String::new(), String::new(), DEFAULT_NESTED_HOTKEY.to_string(), DEFAULT_RECORD_HOTKEY.to_string()],
+            hotkeys: [DEFAULT_HOTKEY.into(), String::new(), String::new(), String::new(), String::new(), DEFAULT_NESTED_HOTKEY.into(), DEFAULT_RECORD_HOTKEY.into()],
             auto_save: false,
             save_dir: default_save_dir(),
-            file_name: DEFAULT_FILE_NAME.to_string(),
+            file_name: DEFAULT_FILE_NAME.into(),
             theme: ThemeMode::System,
             remember_colors: true,
-            colors: std::array::from_fn(|_| String::new()),
-            options: std::array::from_fn(|_| String::new()),
+            colors: Default::default(),
+            options: Default::default(),
             format: Kind::Png,
             nested_capture: true,
             shell_menu: SHELL_MODERN,
             compression: CUSTOM,
             quality: 80,
-            rec: crate::recfmt::Settings::default(),
-            convert: crate::convert_prefs::ConvertPrefs::default(),
+            rec: Default::default(),
+            convert: Default::default(),
+            privacy: Default::default(),
             unreadable: false,
         };
         let mut legacy_balanced = false;
         for line in text.lines() {
-            let legacy = line.strip_prefix("hotkey=").filter(|v| !v.trim().is_empty()).map(|v| (Action::Snip, v));
-            let hotkey_line = legacy.or_else(|| Action::ALL.iter().find_map(|a| line.strip_prefix(&format!("hotkey.{}=", a.key())).map(|v| (*a, v))));
-            if let Some((action, v)) = hotkey_line {
-                let v = v.trim();
-                if v.is_empty() {
-                    cfg.hotkeys[action.index()] = String::new();
-                } else if validate_hotkey(v).is_ok() {
-                    cfg.hotkeys[action.index()] = v.to_string();
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            let t = val.trim();
+            let idx = |pre: &str| key.strip_prefix(pre).and_then(|s| s.parse::<usize>().ok()).filter(|&i| i < 9);
+            if key == "hotkey" && !t.is_empty() {
+                if validate_hotkey(t).is_ok() {
+                    cfg.hotkeys[Action::Snip.index()] = t.into();
                 }
-            } else if let Some(v) = line.strip_prefix("auto_save=") {
-                cfg.auto_save = v.trim() == "1";
-            } else if let Some(v) = line.strip_prefix("shell_menu=") {
-                cfg.shell_menu = match v.trim() {
-                    "0" => SHELL_OFF,
-                    "2" => SHELL_CLASSIC,
-                    _ => SHELL_MODERN,
-                };
-            } else if let Some(v) = line.strip_prefix("nested_capture=") {
-                cfg.nested_capture = v.trim() == "1";
-            } else if let Some(v) = line.strip_prefix("format=") {
-                if let Some(k) = Kind::from_extension(v.trim()).filter(|k| OUTPUT_KINDS.contains(k)) {
-                    cfg.format = k;
+            } else if let Some(name) = key.strip_prefix("hotkey.") {
+                if let Some(a) = Action::ALL.iter().find(|a| a.key() == name)
+                    && (t.is_empty() || validate_hotkey(t).is_ok())
+                {
+                    cfg.hotkeys[a.index()] = t.into();
                 }
-            } else if let Some(v) = line.strip_prefix("compression=") {
-                match v.trim() {
-                    "balanced" => {
-                        cfg.compression = CUSTOM;
-                        legacy_balanced = true;
+            } else if let Some(i) = idx("color.") {
+                if parse_color(val).is_some() {
+                    cfg.colors[i] = t.into();
+                }
+            } else if let Some(i) = idx("options.") {
+                if apply_options(val, &mut crate::annot::Style::default()) {
+                    cfg.options[i] = t.into();
+                }
+            } else {
+                match key {
+                    "auto_save" => cfg.auto_save = t == "1",
+                    "shell_menu" => cfg.shell_menu = match t { "0" => SHELL_OFF, "2" => SHELL_CLASSIC, _ => SHELL_MODERN },
+                    "nested_capture" => cfg.nested_capture = t == "1",
+                    "format" => if let Some(k) = Kind::from_extension(t).filter(|k| OUTPUT_KINDS.contains(k)) { cfg.format = k; },
+                    "compression" => match t {
+                        "balanced" => (cfg.compression, legacy_balanced) = (CUSTOM, true),
+                        "custom" => cfg.compression = CUSTOM,
+                        "lossless" => cfg.compression = LOSSLESS,
+                        _ => {}
+                    },
+                    "quality" => if let Ok(q) = t.parse::<u32>() { cfg.quality = QUALITY_STEPS[quality_step(q.clamp(1, 100) as u8)].1; },
+                    "remember_colors" => cfg.remember_colors = t != "0",
+                    "theme" => if let Some(m) = ThemeMode::parse(val) { cfg.theme = m; },
+                    "file_name" if !t.is_empty() && t.chars().count() <= 120 && !t.chars().any(char::is_control) => cfg.file_name = t.to_string(),
+                    "save_dir" => {
+                        let dir = PathBuf::from(t);
+                        if dir.is_absolute() && !t.contains('\u{FFFD}') && !t.chars().any(char::is_control) {
+                            cfg.save_dir = dir;
+                        }
                     }
-                    "custom" => cfg.compression = CUSTOM,
-                    "lossless" => cfg.compression = LOSSLESS,
-                    _ => {}
-                }
-            } else if let Some(v) = line.strip_prefix("quality=") {
-                if let Ok(q) = v.trim().parse::<u32>() {
-                    cfg.quality = QUALITY_STEPS[quality_step(q.clamp(1, 100) as u8)].1;
-                }
-            } else if cfg.rec.parse_line(line) || cfg.convert.parse_line(line) {
-            } else if let Some(v) = line.strip_prefix("remember_colors=") {
-                cfg.remember_colors = v.trim() != "0";
-            } else if let Some((i, v)) = line.strip_prefix("color.").and_then(|r| r.split_once('=')).and_then(|(i, v)| Some((i.parse::<usize>().ok().filter(|i| *i < 9)?, v))) {
-                if parse_color(v).is_some() {
-                    cfg.colors[i] = v.trim().to_string();
-                }
-            } else if let Some((i, v)) = line.strip_prefix("options.").and_then(|r| r.split_once('=')).and_then(|(i, v)| Some((i.parse::<usize>().ok().filter(|i| *i < 9)?, v))) {
-                if apply_options(v, &mut crate::annot::Style::default()) {
-                    cfg.options[i] = v.trim().to_string();
-                }
-            } else if let Some(v) = line.strip_prefix("theme=") {
-                if let Some(m) = ThemeMode::parse(v) {
-                    cfg.theme = m;
-                }
-            } else if let Some(v) = line.strip_prefix("file_name=") {
-                let t = v.trim();
-                if !t.is_empty() && t.chars().count() <= 120 && !t.chars().any(char::is_control) {
-                    cfg.file_name = t.to_string();
-                }
-            } else if let Some(v) = line.strip_prefix("save_dir=") {
-                let t = v.trim();
-                let dir = PathBuf::from(t);
-                if dir.is_absolute() && !t.contains('\u{FFFD}') && !t.chars().any(char::is_control) {
-                    cfg.save_dir = dir;
+                    _ => {
+                        let _ = cfg.rec.parse_line(line) || cfg.convert.parse_line(line) || cfg.privacy.parse_line(line);
+                    }
                 }
             }
         }
@@ -704,17 +656,17 @@ impl Config {
         if self.unreadable {
             return Err(anyhow!(UNREADABLE));
         }
-        self.save_to(&config_path().ok_or_else(|| anyhow!("no settings folder"))?)
+        self.save_to(&config_dir().ok_or_else(|| anyhow!("no settings folder"))?.join("config.txt"))
     }
 
-    fn save_to(&self, path: &std::path::Path) -> Result<()> {
+    fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            fs::create_dir_all(dir)?;
         }
-        crate::convert::write_atomic(
+        write_atomic(
             path,
             format!(
-                "{}auto_save={}\nsave_dir={}\nfile_name={}\ntheme={}\nremember_colors={}\nnested_capture={}\nshell_menu={}\nformat={}\ncompression={}\nquality={}\n{}{}{}{}",
+                "{}auto_save={}\nsave_dir={}\nfile_name={}\ntheme={}\nremember_colors={}\nnested_capture={}\nshell_menu={}\nformat={}\ncompression={}\nquality={}\n{}{}{}{}{}",
                 Action::ALL.iter().map(|a| format!("hotkey.{}={}\n", a.key(), self.hotkeys[a.index()])).collect::<String>(),
                 if self.auto_save { 1 } else { 0 },
                 self.save_dir.display(),
@@ -728,6 +680,7 @@ impl Config {
                 self.quality,
                 self.rec.lines(),
                 self.convert.lines(),
+                self.privacy.lines(),
                 self.colors.iter().enumerate().filter(|(_, c)| !c.is_empty()).map(|(i, c)| format!("color.{i}={c}\n")).collect::<String>(),
                 self.options.iter().enumerate().filter(|(_, o)| !o.is_empty()).map(|(i, o)| format!("options.{i}={o}\n")).collect::<String>()
             )
@@ -737,85 +690,33 @@ impl Config {
     }
 }
 
-fn text_of(bytes: &[u8]) -> String {
+fn text_of(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     let utf16 = |b: &[u8], unit: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| unit(*c)).collect::<Vec<u16>>());
     if let Some(rest) = bytes.strip_prefix(b"\xFF\xFE") {
-        return utf16(rest, u16::from_le_bytes);
+        return utf16(rest, u16::from_le_bytes).into();
     }
     if let Some(rest) = bytes.strip_prefix(b"\xFE\xFF") {
-        return utf16(rest, u16::from_be_bytes);
+        return utf16(rest, u16::from_be_bytes).into();
     }
-    String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)).into_owned()
+    String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
 }
 
 pub fn validate_hotkey(spec: &str) -> std::result::Result<(), &'static str> {
-    use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-    use std::str::FromStr;
+    const STANDALONE: &[Code] = &[F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24, PrintScreen, Pause, ScrollLock];
+    const CTRL_RESERVED: &[Code] = &[Escape, F4, KeyC, KeyV, KeyX, KeyZ, KeyY, KeyA, KeyS, KeyF, KeyP, KeyW, KeyT, KeyN, KeyO, KeyR, KeyH];
     if spec.trim().is_empty() {
         return Err("Empty shortcut");
     }
     let hk = HotKey::from_str(spec.trim()).map_err(|_| "That key can't be used")?;
-    let (key, mods) = (hk.key, hk.mods);
-    let ctrl = mods.contains(Modifiers::CONTROL);
-    let alt = mods.contains(Modifiers::ALT);
-    let shift = mods.contains(Modifiers::SHIFT);
-    let win = mods.contains(Modifiers::SUPER);
-    let count = [ctrl, alt, shift, win].iter().filter(|b| **b).count();
-    let function_key = matches!(
-        key,
-        Code::F1
-            | Code::F2
-            | Code::F3
-            | Code::F4
-            | Code::F5
-            | Code::F6
-            | Code::F7
-            | Code::F8
-            | Code::F9
-            | Code::F10
-            | Code::F11
-            | Code::F12
-            | Code::F13
-            | Code::F14
-            | Code::F15
-            | Code::F16
-            | Code::F17
-            | Code::F18
-            | Code::F19
-            | Code::F20
-            | Code::F21
-            | Code::F22
-            | Code::F23
-            | Code::F24
-    );
-    let standalone = function_key || matches!(key, Code::PrintScreen | Code::Pause | Code::ScrollLock);
-    if !standalone && !(ctrl || win || count >= 2) {
+    let key = hk.key;
+    let control_or_win = Modifiers::CONTROL | Modifiers::SUPER;
+    let mods = hk.mods & (control_or_win | Modifiers::ALT | Modifiers::SHIFT);
+    if !STANDALONE.contains(&key) && !mods.intersects(control_or_win) && mods.bits().count_ones() < 2 {
         return Err("Hold Ctrl or Win (or two modifiers) with the key");
     }
-    let only = |c, a, s, w| (ctrl, alt, shift, win) == (c, a, s, w);
-    let reserved = (only(false, true, false, false) && matches!(key, Code::F4 | Code::Space | Code::Tab | Code::Escape))
-        || (only(true, false, false, false)
-            && matches!(
-                key,
-                Code::Escape
-                    | Code::F4
-                    | Code::KeyC
-                    | Code::KeyV
-                    | Code::KeyX
-                    | Code::KeyZ
-                    | Code::KeyY
-                    | Code::KeyA
-                    | Code::KeyS
-                    | Code::KeyF
-                    | Code::KeyP
-                    | Code::KeyW
-                    | Code::KeyT
-                    | Code::KeyN
-                    | Code::KeyO
-                    | Code::KeyR
-                    | Code::KeyH
-            ))
-        || (only(false, false, true, false) && matches!(key, Code::Delete | Code::F10));
+    let reserved = (mods == Modifiers::ALT && [F4, Space, Tab, Escape].contains(&key))
+        || (mods == Modifiers::CONTROL && CTRL_RESERVED.contains(&key))
+        || (mods == Modifiers::SHIFT && [Delete, F10].contains(&key));
     if reserved {
         return Err("Windows and apps use that one; pick another");
     }
@@ -823,8 +724,6 @@ pub fn validate_hotkey(spec: &str) -> std::result::Result<(), &'static str> {
 }
 
 pub fn same_hotkey(a: &str, b: &str) -> bool {
-    use global_hotkey::hotkey::HotKey;
-    use std::str::FromStr;
     match (HotKey::from_str(a.trim()), HotKey::from_str(b.trim())) {
         (Ok(x), Ok(y)) => x.mods == y.mods && x.key == y.key,
         _ => false,
@@ -844,19 +743,29 @@ pub fn pretty_hotkey(s: &str) -> String {
         .join(" + ")
 }
 
-const VALUE_NAME: windows::core::PCWSTR = w!("Snipping");
-const RUN_KEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const APPROVED_KEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+const VALUE_NAME: PCWSTR = w!("Snipping");
+const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const APPROVED_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
 
-fn open_key(path: windows::core::PCWSTR, access: windows::Win32::System::Registry::REG_SAM_FLAGS) -> Result<HKEY> {
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+fn open_key(path: PCWSTR, access: REG_SAM_FLAGS) -> Result<RegKey> {
     let mut key = HKEY::default();
     unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, path, None, access, &mut key) }.ok().map_err(|e| anyhow!("open registry key: {e}"))?;
-    Ok(key)
+    Ok(RegKey(key))
 }
 
 pub(crate) fn reg_string(root: HKEY, key: &str, name: Option<&str>) -> Option<String> {
     const MAX_VALUE_BYTES: u32 = 1 << 20;
-    let (key, name) = (crate::wide(key), name.map(crate::wide));
+    let (key, name) = (wide(key), name.map(wide));
     let (key, name) = (PCWSTR(key.as_ptr()), name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr())));
     let mut size = 0u32;
     unsafe { RegGetValueW(root, key, name, RRF_RT_REG_SZ, None, None, Some(&mut size)) }.ok().ok()?;
@@ -865,67 +774,48 @@ pub(crate) fn reg_string(root: HKEY, key: &str, name: Option<&str>) -> Option<St
     }
     let mut buf = vec![0u16; size as usize / 2 + 1];
     size = (buf.len() * 2) as u32;
-    unsafe { RegGetValueW(root, key, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut size)) }.ok().ok()?;
+    let out = Some(buf.as_mut_ptr().cast());
+    unsafe { RegGetValueW(root, key, name, RRF_RT_REG_SZ, None, out, Some(&mut size)) }.ok().ok()?;
     let len = (size as usize / 2).min(buf.len());
     Some(String::from_utf16_lossy(&buf[..len]).trim_end_matches('\0').to_string())
 }
 
-fn run_value() -> Option<String> {
-    reg_string(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", Some("Snipping"))
-}
-
-fn turned_off(approved: &[u8]) -> bool {
-    approved.first().is_some_and(|b| b & 1 == 1)
-}
-
-fn switched_off_in_windows() -> bool {
-    let Ok(key) = open_key(APPROVED_KEY, KEY_QUERY_VALUE) else {
-        return false;
-    };
-    let mut buf = [0u8; 16];
-    let mut len = buf.len() as u32;
-    let ok = unsafe { RegQueryValueExW(key, VALUE_NAME, None, None, Some(buf.as_mut_ptr()), Some(&mut len)) }.is_ok();
-    unsafe {
-        let _ = RegCloseKey(key);
-    }
-    ok && turned_off(&buf[..(len as usize).min(buf.len())])
-}
-
 pub fn autostart_enabled() -> bool {
-    let Some(value) = run_value() else {
+    let Some(value) = reg_string(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", Some("Snipping")) else {
         return false;
     };
-    let ours = std::env::current_exe().is_ok_and(|exe| value.eq_ignore_ascii_case(&format!("\"{}\"", exe.display())));
-    ours && !switched_off_in_windows()
+    if !std::env::current_exe().is_ok_and(|exe| value.eq_ignore_ascii_case(&format!("\"{}\"", exe.display()))) {
+        return false;
+    }
+    let Ok(key) = open_key(APPROVED_KEY, KEY_QUERY_VALUE) else {
+        return true;
+    };
+    let (mut buf, mut len) = ([0u8; 16], 16u32);
+    let ok = unsafe { RegQueryValueExW(key.0, VALUE_NAME, None, None, Some(buf.as_mut_ptr()), Some(&mut len)) }.is_ok();
+    !(ok && len > 0 && buf[0] & 1 == 1)
 }
 
 pub fn set_autostart(on: bool) -> Result<()> {
     let cmd = if on { Some(format!("\"{}\"", std::env::current_exe()?.display())) } else { None };
     let key = if on {
         let mut key = HKEY::default();
-        unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None) }
-            .ok()
-            .map_err(|e| anyhow!("create registry key: {e}"))?;
-        key
+        let (acc, opt) = (KEY_SET_VALUE, REG_OPTION_NON_VOLATILE);
+        unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, PCWSTR::null(), opt, acc, None, &mut key, None) }.ok().map_err(|e| anyhow!("create registry key: {e}"))?;
+        RegKey(key)
     } else {
         open_key(RUN_KEY, KEY_SET_VALUE)?
     };
     let res = if let Some(cmd) = cmd {
-        let bytes: Vec<u8> = crate::wide(&cmd).iter().flat_map(|u| u.to_le_bytes()).collect();
-        unsafe { RegSetValueExW(key, VALUE_NAME, None, REG_SZ, Some(&bytes)) }.ok()
+        let bytes: Vec<u8> = wide(&cmd).iter().flat_map(|u| u.to_le_bytes()).collect();
+        unsafe { RegSetValueExW(key.0, VALUE_NAME, None, REG_SZ, Some(&bytes)) }.ok()
     } else {
-        let _ = unsafe { RegDeleteValueW(key, VALUE_NAME) };
+        let _ = unsafe { RegDeleteValueW(key.0, VALUE_NAME) };
         Ok(())
     };
-    unsafe {
-        let _ = RegCloseKey(key);
-    }
+    drop(key);
     res.map_err(|e| anyhow!("write Run key: {e}"))?;
     if on && let Ok(key) = open_key(APPROVED_KEY, KEY_SET_VALUE) {
-        let gone = unsafe { RegDeleteValueW(key, VALUE_NAME) };
-        unsafe {
-            let _ = RegCloseKey(key);
-        }
+        let gone = unsafe { RegDeleteValueW(key.0, VALUE_NAME) };
         if gone.is_err() && gone != ERROR_FILE_NOT_FOUND {
             return Err(anyhow!("clear the startup switch: {gone:?}"));
         }

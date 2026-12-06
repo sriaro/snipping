@@ -61,9 +61,17 @@ fn flag(v: &str) -> Option<bool> {
     }
 }
 
-fn number(v: &str) -> Option<String> {
+pub(crate) const MAX_FIELD_CHARS: usize = 120;
+
+pub(crate) fn dimension(v: &str) -> Option<f32> {
     let v = v.trim();
-    (v.len() <= 10 && v.parse::<f32>().is_ok_and(|n| (1.0..=65535.0).contains(&n))).then(|| v.to_string())
+    (v.len() <= MAX_FIELD_CHARS).then(|| v.parse::<f32>().ok()).flatten().filter(|n| (1.0..=65535.0).contains(n))
+}
+
+fn set_dimension(field: &mut String, value: &str) {
+    if dimension(value).is_some() {
+        value.trim().clone_into(field);
+    }
 }
 
 impl ConvertPrefs {
@@ -103,9 +111,9 @@ impl ConvertPrefs {
             "exists" => self.exists = by_name(&EXISTS, v).unwrap_or(self.exists),
             "resize" => self.resize_on = flag(v).unwrap_or(self.resize_on),
             "resize_mode" => self.resize_mode = v.trim().parse::<u32>().map_or(self.resize_mode, |m| m.min(2) as u8),
-            "percent" => self.percent = number(v).unwrap_or_else(|| self.percent.clone()),
-            "width" => self.width = number(v).unwrap_or_else(|| self.width.clone()),
-            "height" => self.height = number(v).unwrap_or_else(|| self.height.clone()),
+            "percent" => set_dimension(&mut self.percent, v),
+            "width" => set_dimension(&mut self.width, v),
+            "height" => set_dimension(&mut self.height, v),
             "filter" => self.filter = by_name(&FILTER, v).unwrap_or(self.filter),
             "folder" => {
                 let t = v.trim();

@@ -1,11 +1,7 @@
 use anyhow::{Result, anyhow};
-use std::path::Path;
-use windows::{
-    Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegEnumKeyExW, RegOpenKeyExW, RegSetValueExW,
-    },
-    core::{PCWSTR, PWSTR},
-};
+use std::sync::{Mutex, atomic::{AtomicU8, Ordering}};
+use windows::Win32::System::Registry::*;
+use windows::core::{PCWSTR, PWSTR};
 
 const EXTS: &[&str] = &["png", "jpg", "jpeg", "jfif", "webp", "avif", "jxl", "gif", "tif", "tiff", "bmp", "ico", "heic", "heif", "hif", "jp2", "j2k", "j2c", "jpc", "psd", "svg", "svgz"];
 const VERB: &str = "Snipping";
@@ -17,23 +13,11 @@ pub fn extensions() -> impl Iterator<Item = &'static str> {
     EXTS.iter().copied().chain(crate::readers::RAW_EXTS.iter().copied())
 }
 
-fn verb_key(ext: &str) -> String {
-    format!("Software\\Classes\\SystemFileAssociations\\.{ext}\\shell\\{VERB}")
+fn shell_key(ext: &str, verb: &str) -> String {
+    format!("Software\\Classes\\SystemFileAssociations\\.{ext}\\shell\\{verb}")
 }
 
-fn old_verb_key(ext: &str) -> String {
-    format!("Software\\Classes\\SystemFileAssociations\\.{ext}\\shell\\{OLD_VERB}")
-}
-
-fn command_line(exe: &Path) -> String {
-    format!("\"{}\" --convert-ui \"%1\"", exe.display())
-}
-
-fn bare_command(exe: &Path, flag: &str) -> String {
-    format!("\"{}\" {flag}", exe.display())
-}
-
-fn put(path: &str, name: Option<&str>, value: &str) -> Result<()> {
+pub(crate) fn put(path: &str, name: Option<&str>, value: &str) -> Result<()> {
     let (p, v) = (crate::wide(path), crate::wide(value));
     let n = name.map(crate::wide);
     let mut key = HKEY::default();
@@ -46,25 +30,6 @@ fn put(path: &str, name: Option<&str>, value: &str) -> Result<()> {
     }
 }
 
-pub fn register(exe: &Path) -> Result<()> {
-    let icon = format!("\"{}\",0", exe.display());
-    let submenu = |key: &str, items: &[(&str, &str, String)]| -> Result<()> {
-        put(key, Some("MUIVerb"), "Snipping")?;
-        put(key, Some("Icon"), &icon)?;
-        put(key, Some("SubCommands"), "")?;
-        for (name, label, command) in items {
-            put(&format!("{key}\\shell\\{name}"), Some("MUIVerb"), label)?;
-            put(&format!("{key}\\shell\\{name}\\command"), None, command)?;
-        }
-        Ok(())
-    };
-    let files = [("1convert", "Convert\u{2026}", command_line(exe)), ("2record", "Record screen\u{2026}", bare_command(exe, "--record"))];
-    for ext in extensions() {
-        submenu(&verb_key(ext), &files)?;
-    }
-    submenu(BACKGROUND_KEY, &[("1capture", "Capture screen", bare_command(exe, "--capture")), ("2record", "Record screen\u{2026}", bare_command(exe, "--record"))])
-}
-
 fn delete_tree(path: &str) {
     let k = crate::wide(path);
     unsafe {
@@ -72,58 +37,25 @@ fn delete_tree(path: &str) {
     }
 }
 
-fn purge_old_verbs() {
-    let base = crate::wide("Software\\Classes\\SystemFileAssociations");
-    let mut names = Vec::new();
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(base.as_ptr()), None, KEY_READ, &mut key).ok().is_err() {
-            return;
-        }
-        let mut i = 0;
-        loop {
-            let mut buf = [0u16; 256];
-            let mut len = buf.len() as u32;
-            if RegEnumKeyExW(key, i, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None).0 != 0 {
-                break;
-            }
-            names.push(String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]));
-            i += 1;
-        }
-        let _ = RegCloseKey(key);
-    }
-    for n in names {
-        delete_tree(&format!("Software\\Classes\\SystemFileAssociations\\{n}\\shell\\{OLD_VERB}"));
-    }
-}
-
-static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(crate::config::SHELL_OFF);
+static MODE: AtomicU8 = AtomicU8::new(crate::config::SHELL_OFF);
 
 pub fn wants_modern() -> bool {
-    MODE.load(std::sync::atomic::Ordering::SeqCst) == crate::config::SHELL_MODERN
+    MODE.load(Ordering::SeqCst) == crate::config::SHELL_MODERN
 }
 
 fn unregister() {
     for ext in extensions() {
-        delete_tree(&verb_key(ext));
-        delete_tree(&old_verb_key(ext));
+        delete_tree(&shell_key(ext, VERB));
+        delete_tree(&shell_key(ext, OLD_VERB));
     }
     delete_tree(BACKGROUND_KEY);
     delete_tree(OLD_MENU_KEY);
 }
 
-fn registered_command(key: &str) -> Option<String> {
-    crate::config::reg_string(HKEY_CURRENT_USER, key, None)
-}
-
-static CLASSIC: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn lock_classic() -> std::sync::MutexGuard<'static, ()> {
-    CLASSIC.lock().unwrap_or_else(|e| e.into_inner())
-}
+static CLASSIC: Mutex<()> = Mutex::new(());
 
 pub fn package_took_over() {
-    let _classic = lock_classic();
+    let _classic = crate::par::lock(&CLASSIC);
     if wants_modern() {
         unregister();
     }
@@ -131,21 +63,59 @@ pub fn package_took_over() {
 
 pub fn sync(mode: u8) -> Result<()> {
     use crate::config::{SHELL_CLASSIC, SHELL_MODERN};
-    let classic = lock_classic();
-    MODE.store(mode, std::sync::atomic::Ordering::SeqCst);
-    purge_old_verbs();
-    let convert = registered_command(&format!("{}\\shell\\1convert\\command", verb_key("png")));
-    let record = registered_command(&format!("{BACKGROUND_KEY}\\shell\\2record\\command"));
-    let old = registered_command(&format!("{}\\command", old_verb_key("png")));
+    let classic = crate::par::lock(&CLASSIC);
+    MODE.store(mode, Ordering::SeqCst);
+    let base = crate::wide("Software\\Classes\\SystemFileAssociations");
+    let mut names = Vec::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(base.as_ptr()), None, KEY_READ, &mut key).ok().is_ok() {
+            let mut i = 0;
+            loop {
+                let mut buf = [0u16; 256];
+                let mut len = buf.len() as u32;
+                if RegEnumKeyExW(key, i, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None).0 != 0 {
+                    break;
+                }
+                names.push(String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]));
+                i += 1;
+            }
+            let _ = RegCloseKey(key);
+        }
+    }
+    for n in names {
+        delete_tree(&format!("Software\\Classes\\SystemFileAssociations\\{n}\\shell\\{OLD_VERB}"));
+    }
+    let reg = |key: &str| crate::config::reg_string(HKEY_CURRENT_USER, key, None);
+    let convert = reg(&format!("{}\\shell\\1convert\\command", shell_key("png", VERB)));
+    let record = reg(&format!("{BACKGROUND_KEY}\\shell\\2record\\command"));
+    let old = reg(&format!("{}\\command", shell_key("png", OLD_VERB)));
     let classic_there = convert.is_some() || record.is_some() || old.is_some();
     let add_classic = |always: bool| -> Result<()> {
         let exe = std::env::current_exe()?;
-        if always || convert.as_deref() != Some(command_line(&exe).as_str()) || record.as_deref() != Some(bare_command(&exe, "--record").as_str()) {
+        let cmd_convert = format!("\"{}\" --convert-ui \"%1\"", exe.display());
+        let cmd_record = format!("\"{}\" --record", exe.display());
+        if always || convert.as_deref() != Some(cmd_convert.as_str()) || record.as_deref() != Some(cmd_record.as_str()) {
             delete_tree(OLD_MENU_KEY);
             for ext in extensions() {
-                delete_tree(&old_verb_key(ext));
+                delete_tree(&shell_key(ext, OLD_VERB));
             }
-            register(&exe)?;
+            let icon = format!("\"{}\",0", exe.display());
+            let submenu = |key: &str, items: &[(&str, &str, String)]| -> Result<()> {
+                put(key, Some("MUIVerb"), "Snipping")?;
+                put(key, Some("Icon"), &icon)?;
+                put(key, Some("SubCommands"), "")?;
+                for (name, label, command) in items {
+                    put(&format!("{key}\\shell\\{name}"), Some("MUIVerb"), label)?;
+                    put(&format!("{key}\\shell\\{name}\\command"), None, command)?;
+                }
+                Ok(())
+            };
+            let files = [("1convert", "Convert\u{2026}", cmd_convert), ("2record", "Record screen\u{2026}", cmd_record.clone())];
+            for ext in extensions() {
+                submenu(&shell_key(ext, VERB), &files)?;
+            }
+            submenu(BACKGROUND_KEY, &[("1capture", "Capture screen", format!("\"{}\" --capture", exe.display())), ("2record", "Record screen\u{2026}", cmd_record)])?;
         }
         Ok(())
     };

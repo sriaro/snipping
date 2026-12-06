@@ -1,26 +1,25 @@
-use std::{
-    ffi::OsString,
-    os::windows::{ffi::OsStringExt, process::CommandExt},
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
-    time::{Duration, Instant},
-};
-use windows::{
-    Win32::{
-        Foundation::{CLASS_E_NOAGGREGATION, E_NOTIMPL, S_FALSE, S_OK},
-        System::{
-            Com::{
-                CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject, CoRevokeClassObject, CoUninitialize, IBindCtx, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE,
-            },
-            Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW},
-        },
-        UI::Shell::{
-            ECF_HASSUBCOMMANDS, ECS_ENABLED, ECS_HIDDEN, IEnumExplorerCommand, IEnumExplorerCommand_Impl, IExplorerCommand, IExplorerCommand_Impl, IShellItem, IShellItemArray, SHStrDupW,
-            SIGDN_FILESYSPATH,
-        },
-    },
-    core::{BOOL, GUID, Interface, PCWSTR, PWSTR, Ref, implement},
-};
+use crate::config::reg_string;
+use crate::convert::write_atomic;
+use crate::par::lock;
+use crate::shell_menu::{extensions, package_took_over, wants_modern};
+use crate::{app_convert, hand_to_running, wide};
+use anyhow::anyhow;
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::Read;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::{self, *}};
+use std::time::{Duration, Instant};
+use windows::Management::Deployment::*;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::{Com::*, Diagnostics::ToolHelp::*, Registry::*, Threading::*};
+use windows::Win32::UI::{Shell::*, WindowsAndMessaging::*};
+use windows::core::{BOOL, GUID, HRESULT, HSTRING, IUnknown, Interface};
+use windows::core::{PCWSTR, PWSTR, Ref, Result as WinResult, implement};
 
 #[path = "shell_assets.rs"]
 mod shell_assets;
@@ -56,15 +55,15 @@ struct Command {
 
 impl Command {
     fn create(kind: Kind) -> IExplorerCommand {
-        LIVE.fetch_add(1, Ordering::Relaxed);
-        CREATED.fetch_add(1, Ordering::Relaxed);
+        LIVE.fetch_add(1, Relaxed);
+        CREATED.fetch_add(1, Relaxed);
         Command { kind }.into()
     }
 }
 
 impl Drop for Command {
     fn drop(&mut self) {
-        LIVE.fetch_sub(1, Ordering::Relaxed);
+        LIVE.fetch_sub(1, Relaxed);
     }
 }
 
@@ -72,13 +71,9 @@ fn fs_path(item: &IShellItem) -> Option<PathBuf> {
     unsafe {
         let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let path = PathBuf::from(OsString::from_wide(name.as_wide()));
-        windows::Win32::System::Com::CoTaskMemFree(Some(name.as_ptr() as *const _));
+        CoTaskMemFree(Some(name.as_ptr() as *const _));
         Some(path)
     }
-}
-
-fn is_text(path: &Path) -> bool {
-    path.to_str().is_some()
 }
 
 fn paths_of(items: Option<&IShellItemArray>) -> Vec<PathBuf> {
@@ -91,7 +86,8 @@ fn paths_of(items: Option<&IShellItemArray>) -> Vec<PathBuf> {
             if out.len() >= crate::convert_ui::MAX_FILES {
                 break;
             }
-            out.extend(items.GetItemAt(i).ok().and_then(|item| fs_path(&item)).filter(|p| is_text(p)));
+            let got = items.GetItemAt(i).ok().and_then(|item| fs_path(&item)).filter(|p| p.to_str().is_some());
+            out.extend(got);
         }
     }
     out
@@ -104,23 +100,14 @@ fn on_folder(items: Option<&IShellItemArray>) -> bool {
 
 const MAX_COMMAND_LINE: usize = 30_000;
 
-fn fits_command_line(exe: &Path, files: &[PathBuf]) -> bool {
-    let cost = |p: &Path| p.as_os_str().len() + 3;
-    cost(exe) + "--convert-ui".len() + 1 + files.iter().map(|f| cost(f)).sum::<usize>() <= MAX_COMMAND_LINE
-}
-
-fn queue_files(dir: &Path, files: &[PathBuf]) -> std::io::Result<()> {
-    crate::app_convert::queue_request(dir, &files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>().join("\n"))
-}
-
-fn dup(s: &str) -> windows::core::Result<PWSTR> {
-    let w = crate::wide(s);
+fn dup(s: &str) -> WinResult<PWSTR> {
+    let w = wide(s);
     unsafe { SHStrDupW(PCWSTR(w.as_ptr())) }
 }
 
 #[allow(non_snake_case)]
 impl IExplorerCommand_Impl for Command_Impl {
-    fn GetTitle(&self, _items: Ref<IShellItemArray>) -> windows::core::Result<PWSTR> {
+    fn GetTitle(&self, _items: Ref<IShellItemArray>) -> WinResult<PWSTR> {
         dup(match self.kind {
             Kind::Root => "Snipping",
             Kind::Convert => "Convert\u{2026}",
@@ -129,22 +116,22 @@ impl IExplorerCommand_Impl for Command_Impl {
         })
     }
 
-    fn GetIcon(&self, _items: Ref<IShellItemArray>) -> windows::core::Result<PWSTR> {
+    fn GetIcon(&self, _items: Ref<IShellItemArray>) -> WinResult<PWSTR> {
         match (self.kind, std::env::current_exe()) {
             (Kind::Root, Ok(exe)) => dup(&format!("{},0", exe.display())),
             _ => Err(E_NOTIMPL.into()),
         }
     }
 
-    fn GetToolTip(&self, _items: Ref<IShellItemArray>) -> windows::core::Result<PWSTR> {
+    fn GetToolTip(&self, _items: Ref<IShellItemArray>) -> WinResult<PWSTR> {
         Err(E_NOTIMPL.into())
     }
 
-    fn GetCanonicalName(&self) -> windows::core::Result<GUID> {
+    fn GetCanonicalName(&self) -> WinResult<GUID> {
         Err(E_NOTIMPL.into())
     }
 
-    fn GetState(&self, items: Ref<IShellItemArray>, _slow: BOOL) -> windows::core::Result<u32> {
+    fn GetState(&self, items: Ref<IShellItemArray>, _slow: BOOL) -> WinResult<u32> {
         let hidden = match self.kind {
             Kind::Convert => on_folder(items.as_ref()),
             Kind::Capture => !on_folder(items.as_ref()),
@@ -153,7 +140,7 @@ impl IExplorerCommand_Impl for Command_Impl {
         Ok(if hidden { ECS_HIDDEN.0 } else { ECS_ENABLED.0 } as u32)
     }
 
-    fn Invoke(&self, items: Ref<IShellItemArray>, _ctx: Ref<IBindCtx>) -> windows::core::Result<()> {
+    fn Invoke(&self, items: Ref<IShellItemArray>, _ctx: Ref<IBindCtx>) -> WinResult<()> {
         let Ok(exe) = std::env::current_exe() else {
             return Err(E_NOTIMPL.into());
         };
@@ -164,21 +151,23 @@ impl IExplorerCommand_Impl for Command_Impl {
                 let Some(first) = files.first() else {
                     return Ok(());
                 };
-                let body = files.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>().join("\n");
-                if crate::hand_to_running(&body) {
+                let body = files.iter().map(|f| app_convert::request_line(f.as_os_str())).collect::<Vec<_>>().join("\n");
+                if hand_to_running(&body) {
                     return Ok(());
                 }
                 args.push("--convert-ui".into());
-                if fits_command_line(&exe, &files) {
+                let cost = |p: &Path| p.as_os_str().len() + 3;
+                let total = cost(&exe) + "--convert-ui".len() + 1 + files.iter().map(|f| cost(f)).sum::<usize>();
+                if total <= MAX_COMMAND_LINE {
                     args.extend(files.iter().map(|f| f.as_os_str().to_owned()));
                 } else {
-                    queue_files(&crate::app_convert::requests_dir(), &files)?;
+                    app_convert::queue_request(&app_convert::requests_dir(), &body)?;
                     args.push(first.as_os_str().to_owned());
                 }
             }
             Kind::Record | Kind::Capture => {
                 let command = if self.kind == Kind::Record { "--record" } else { "--capture" };
-                if crate::hand_to_running(command) {
+                if hand_to_running(command) {
                     return Ok(());
                 }
                 args.push(command.into());
@@ -189,15 +178,16 @@ impl IExplorerCommand_Impl for Command_Impl {
         Ok(())
     }
 
-    fn GetFlags(&self) -> windows::core::Result<u32> {
+    fn GetFlags(&self) -> WinResult<u32> {
         Ok(if self.kind == Kind::Root { ECF_HASSUBCOMMANDS.0 as u32 } else { 0 })
     }
 
-    fn EnumSubCommands(&self) -> windows::core::Result<IEnumExplorerCommand> {
+    fn EnumSubCommands(&self) -> WinResult<IEnumExplorerCommand> {
         if self.kind != Kind::Root {
             return Err(E_NOTIMPL.into());
         }
-        Ok(Sub { items: vec![Command::create(Kind::Convert), Command::create(Kind::Capture), Command::create(Kind::Record)], at: AtomicUsize::new(0) }.into())
+        let items = vec![Command::create(Kind::Convert), Command::create(Kind::Capture), Command::create(Kind::Record)];
+        Ok(Sub { items, at: AtomicUsize::new(0) }.into())
     }
 }
 
@@ -209,10 +199,10 @@ struct Sub {
 
 #[allow(non_snake_case)]
 impl IEnumExplorerCommand_Impl for Sub_Impl {
-    fn Next(&self, celt: u32, out: *mut Option<IExplorerCommand>, fetched: *mut u32) -> windows::core::HRESULT {
+    fn Next(&self, celt: u32, out: *mut Option<IExplorerCommand>, fetched: *mut u32) -> HRESULT {
         let mut n = 0u32;
         while n < celt {
-            let Ok(at) = self.at.try_update(Ordering::SeqCst, Ordering::SeqCst, |at| (at < self.items.len()).then_some(at + 1)) else {
+            let Ok(at) = self.at.try_update(SeqCst, SeqCst, |at| (at < self.items.len()).then_some(at + 1)) else {
                 break;
             };
             unsafe { out.add(n as usize).write(Some(self.items[at].clone())) };
@@ -224,18 +214,19 @@ impl IEnumExplorerCommand_Impl for Sub_Impl {
         if n == celt { S_OK } else { S_FALSE }
     }
 
-    fn Skip(&self, celt: u32) -> windows::core::Result<()> {
-        let _ = self.at.try_update(Ordering::SeqCst, Ordering::SeqCst, |at| Some(at.saturating_add(celt as usize).min(self.items.len())));
+    fn Skip(&self, celt: u32) -> WinResult<()> {
+        let next = |at: usize| Some(at.saturating_add(celt as usize).min(self.items.len()));
+        let _ = self.at.try_update(SeqCst, SeqCst, next);
         Ok(())
     }
 
-    fn Reset(&self) -> windows::core::Result<()> {
-        self.at.store(0, Ordering::SeqCst);
+    fn Reset(&self) -> WinResult<()> {
+        self.at.store(0, SeqCst);
         Ok(())
     }
 
-    fn Clone(&self) -> windows::core::Result<IEnumExplorerCommand> {
-        Ok(Sub { items: self.items.clone(), at: AtomicUsize::new(self.at.load(Ordering::SeqCst)) }.into())
+    fn Clone(&self) -> WinResult<IEnumExplorerCommand> {
+        Ok(Sub { items: self.items.clone(), at: AtomicUsize::new(self.at.load(SeqCst)) }.into())
     }
 }
 
@@ -244,66 +235,58 @@ struct Factory;
 
 #[allow(non_snake_case)]
 impl IClassFactory_Impl for Factory_Impl {
-    fn CreateInstance(&self, outer: Ref<windows::core::IUnknown>, iid: *const GUID, out: *mut *mut core::ffi::c_void) -> windows::core::Result<()> {
+    fn CreateInstance(&self, outer: Ref<IUnknown>, iid: *const GUID, out: *mut *mut core::ffi::c_void) -> WinResult<()> {
         if outer.is_some() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
         unsafe { Command::create(Kind::Root).query(iid, out).ok() }
     }
 
-    fn LockServer(&self, lock: BOOL) -> windows::core::Result<()> {
+    fn LockServer(&self, lock: BOOL) -> WinResult<()> {
         if lock.as_bool() {
-            LOCKS.fetch_add(1, Ordering::SeqCst);
+            LOCKS.fetch_add(1, SeqCst);
         } else {
-            let _ = LOCKS.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            let _ = LOCKS.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
         }
         Ok(())
     }
 }
 
-struct OwnedHandle(windows::Win32::Foundation::HANDLE);
+struct OwnedHandle(HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
-struct ComRuntime;
-
-impl Drop for ComRuntime {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() };
-    }
-}
-
-struct ClassRegistration {
-    cookie: u32,
-    _factory: IClassFactory,
-}
-
-impl Drop for ClassRegistration {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CoRevokeClassObject(self.cookie);
+            let _ = CloseHandle(self.0);
         }
     }
 }
 
 struct ServerHost {
-    _class: ClassRegistration,
-    _runtime: ComRuntime,
+    cookie: u32,
+    _factory: IClassFactory,
 }
 
 impl ServerHost {
     fn start(clsid: &GUID) -> anyhow::Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-        let runtime = ComRuntime;
         let factory: IClassFactory = Factory.into();
-        let cookie = unsafe { CoRegisterClassObject(clsid, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE)? };
-        Ok(Self { _class: ClassRegistration { cookie, _factory: factory }, _runtime: runtime })
+        match unsafe { CoRegisterClassObject(clsid, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE) } {
+            Ok(cookie) => Ok(Self { cookie, _factory: factory }),
+            Err(e) => {
+                unsafe { CoUninitialize() };
+                Err(e.into())
+            }
+        }
+    }
+}
+
+impl Drop for ServerHost {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CoRevokeClassObject(self.cookie);
+            CoUninitialize();
+        }
     }
 }
 
@@ -314,31 +297,25 @@ const SERVER_UNUSED: Duration = Duration::from_secs(600);
 
 pub fn serve() -> anyhow::Result<()> {
     let _host = ServerHost::start(&CLSID)?;
-    wait_until_idle(|| LIVE.load(Ordering::SeqCst) + LOCKS.load(Ordering::SeqCst) > 0, || CREATED.load(Ordering::SeqCst), SERVER_IDLE, SERVER_UNUSED, Duration::from_millis(250));
-    Ok(())
-}
-
-fn wait_until_idle(busy: impl Fn() -> bool, created: impl Fn() -> u32, idle: Duration, unused: Duration, tick: Duration) {
     let mut quiet_since = Instant::now();
-    let (mut seen, mut used_at) = (created(), quiet_since);
+    let (mut seen, mut used_at) = (CREATED.load(Ordering::SeqCst), quiet_since);
     loop {
         let now = Instant::now();
-        let count = created();
+        let count = CREATED.load(Ordering::SeqCst);
         if count != seen {
             (seen, used_at) = (count, now);
         }
-        if busy() {
+        if LIVE.load(Ordering::SeqCst) + LOCKS.load(Ordering::SeqCst) > 0 {
             quiet_since = now;
         }
-        if now.duration_since(quiet_since) >= idle || now.duration_since(used_at) >= unused {
-            return;
+        if now.duration_since(quiet_since) >= SERVER_IDLE || now.duration_since(used_at) >= SERVER_UNUSED {
+            return Ok(());
         }
-        std::thread::sleep(tick);
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
-fn push_quoted(line: &mut Vec<u16>, arg: &std::ffi::OsStr) {
-    use std::os::windows::ffi::OsStrExt;
+fn push_quoted(line: &mut Vec<u16>, arg: &OsStr) {
     let (quote, slash) = (b'"' as u16, b'\\' as u16);
     if !line.is_empty() {
         line.push(b' ' as u16);
@@ -360,71 +337,46 @@ fn push_quoted(line: &mut Vec<u16>, arg: &std::ffi::OsStr) {
     line.push(quote);
 }
 
-fn command_line_for(exe: &Path, args: &[OsString]) -> Vec<u16> {
+fn spawn_outside_package(exe: &Path, args: &[OsString]) -> std::io::Result<()> {
+    let parent = unsafe {
+        let shell = GetShellWindow();
+        let mut pid = 0u32;
+        if !shell.is_invalid() {
+            GetWindowThreadProcessId(shell, Some(&mut pid));
+        }
+        (pid != 0).then(|| OpenProcess(PROCESS_CREATE_PROCESS, false, pid).ok()).flatten().map(OwnedHandle)
+    };
+    let Some(parent) = parent else {
+        std::process::Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).spawn()?;
+        return Ok(());
+    };
     let mut line = Vec::new();
     push_quoted(&mut line, exe.as_os_str());
     for arg in args {
         push_quoted(&mut line, arg);
     }
     line.push(0);
-    line
-}
-
-fn shell_process() -> Option<OwnedHandle> {
-    use windows::Win32::{
-        System::Threading::{OpenProcess, PROCESS_CREATE_PROCESS},
-        UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
-    };
-    let shell = unsafe { GetShellWindow() };
-    if shell.is_invalid() {
-        return None;
-    }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(shell, Some(&mut pid)) };
-    if pid == 0 {
-        return None;
-    }
-    unsafe { OpenProcess(PROCESS_CREATE_PROCESS, false, pid) }.ok().map(OwnedHandle)
-}
-
-fn spawn_outside_package(exe: &Path, args: &[OsString]) -> std::io::Result<()> {
-    use windows::Win32::System::Threading::{
-        CREATE_NO_WINDOW as NO_WINDOW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
-        PROCESS_INFORMATION, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
-    };
-    let Some(parent) = shell_process() else {
-        std::process::Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).spawn()?;
-        return Ok(());
-    };
-    let mut line = command_line_for(exe, args);
-    let app = crate::wide(&exe.to_string_lossy());
-    let folder = exe.parent().map(|p| crate::wide(&p.to_string_lossy()));
+    let app = wide(exe);
+    let folder = exe.parent().map(wide);
     let mut size = 0usize;
     let _ = unsafe { InitializeProcThreadAttributeList(None, 1, None, &mut size) };
     let mut storage = vec![0u64; size.div_ceil(8).max(1)];
     let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
     unsafe { InitializeProcThreadAttributeList(Some(list), 1, None, &mut size) }.map_err(std::io::Error::other)?;
     let result = (|| {
-        unsafe { UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize, Some((&parent.0 as *const windows::Win32::Foundation::HANDLE).cast()), size_of::<windows::Win32::Foundation::HANDLE>(), None, None) }?;
-        let info = STARTUPINFOEXW { StartupInfo: STARTUPINFOW { cb: size_of::<STARTUPINFOEXW>() as u32, ..Default::default() }, lpAttributeList: list };
+        let par = Some((&parent.0 as *const HANDLE).cast());
+        unsafe { UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize, par, size_of::<HANDLE>(), None, None) }?;
+        let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOEXW>() as u32, ..Default::default() };
+        let info = STARTUPINFOEXW { StartupInfo: startup, lpAttributeList: list };
         let mut process = PROCESS_INFORMATION::default();
+        let dir = folder.as_ref().map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr()));
+        let flags = EXTENDED_STARTUPINFO_PRESENT | PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW);
         unsafe {
-            CreateProcessW(
-                PCWSTR(app.as_ptr()),
-                Some(PWSTR(line.as_mut_ptr())),
-                None,
-                None,
-                false,
-                EXTENDED_STARTUPINFO_PRESENT | NO_WINDOW,
-                None,
-                folder.as_ref().map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr())),
-                &info.StartupInfo,
-                &mut process,
-            )?;
-            let _ = windows::Win32::Foundation::CloseHandle(process.hThread);
-            let _ = windows::Win32::Foundation::CloseHandle(process.hProcess);
+            CreateProcessW(PCWSTR(app.as_ptr()), Some(PWSTR(line.as_mut_ptr())), None, None, false, flags, None, dir, &info.StartupInfo, &mut process)?;
+            let _ = CloseHandle(process.hThread);
+            let _ = CloseHandle(process.hProcess);
         }
-        windows::core::Result::Ok(())
+        WinResult::Ok(())
     })();
     unsafe { DeleteProcThreadAttributeList(list) };
     result.map_err(std::io::Error::other)
@@ -434,34 +386,8 @@ fn is_server_flag(arg: &str) -> bool {
     arg.eq_ignore_ascii_case("-ServerEmbedding") || arg.eq_ignore_ascii_case("/ServerEmbedding")
 }
 
-pub fn is_server_launch(args: &[String]) -> bool {
-    args.get(1).is_some_and(|a| is_server_flag(a))
-}
-
-fn is_server_command_line(line: &str) -> bool {
-    use windows::Win32::{
-        Foundation::{HLOCAL, LocalFree},
-        UI::Shell::CommandLineToArgvW,
-    };
-    let line = crate::wide(line);
-    let mut count = 0i32;
-    let argv = unsafe { CommandLineToArgvW(PCWSTR(line.as_ptr()), &mut count) };
-    if argv.is_null() {
-        return false;
-    }
-    let flag = if count >= 2 { unsafe { (*argv.add(1)).to_string().ok() } } else { None };
-    unsafe {
-        let _ = LocalFree(Some(HLOCAL(argv.cast())));
-    }
-    flag.is_some_and(|f| is_server_flag(&f))
-}
-
-fn machine_dword(key: &str, name: &str) -> Option<u32> {
-    let (key, name) = (crate::wide(key), crate::wide(name));
-    let mut value = 0u32;
-    let mut size = size_of::<u32>() as u32;
-    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_DWORD, None, Some(&mut value as *mut u32 as *mut core::ffi::c_void), Some(&mut size)) };
-    r.is_ok().then_some(value)
+pub fn is_server_launch(args: &[OsString]) -> bool {
+    args.get(1).and_then(|a| a.to_str()).is_some_and(is_server_flag)
 }
 
 pub fn has_identity() -> bool {
@@ -471,24 +397,7 @@ pub fn has_identity() -> bool {
     }
     const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
     let mut len = 0u32;
-    unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
-}
-
-fn package_family(mut read: impl FnMut(*mut u32, *mut u16) -> i32) -> Option<String> {
-    let mut len = 0u32;
-    if read(&mut len, std::ptr::null_mut()) != 122 || !(2..=256).contains(&len) {
-        return None;
-    }
-    let mut text = vec![0u16; len as usize];
-    if read(&mut len, text.as_mut_ptr()) != 0 || len as usize > text.len() {
-        return None;
-    }
-    let end = text[..len as usize].iter().position(|&c| c == 0)?;
-    String::from_utf16(&text[..end]).ok()
-}
-
-fn is_own_family(family: &str) -> bool {
-    family.eq_ignore_ascii_case(PACKAGE_FAMILY)
+    unsafe { GetCurrentPackageFullName(&mut len, null_mut()) != APPMODEL_ERROR_NO_PACKAGE }
 }
 
 pub fn has_own_identity() -> bool {
@@ -496,7 +405,16 @@ pub fn has_own_identity() -> bool {
     unsafe extern "system" {
         fn GetCurrentPackageFamilyName(length: *mut u32, name: *mut u16) -> i32;
     }
-    package_family(|len, name| unsafe { GetCurrentPackageFamilyName(len, name) }).is_some_and(|family| is_own_family(&family))
+    let mut len = 0u32;
+    if unsafe { GetCurrentPackageFamilyName(&mut len, null_mut()) } != 122 || !(2..=256).contains(&len) {
+        return false;
+    }
+    let mut text = vec![0u16; len as usize];
+    if unsafe { GetCurrentPackageFamilyName(&mut len, text.as_mut_ptr()) } != 0 || len as usize > text.len() {
+        return false;
+    }
+    let Some(end) = text[..len as usize].iter().position(|&c| c == 0) else { return false };
+    String::from_utf16(&text[..end]).is_ok_and(|family| family.eq_ignore_ascii_case(PACKAGE_FAMILY))
 }
 
 fn installed_packages() -> Option<Vec<String>> {
@@ -505,15 +423,15 @@ fn installed_packages() -> Option<Vec<String>> {
         fn GetPackagesByPackageFamily(family: *const u16, count: *mut u32, names: *mut *mut u16, buffer_len: *mut u32, buffer: *mut u16) -> i32;
     }
     const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
-    let family = crate::wide(&format!("{PACKAGE}_{PUBLISHER_ID}"));
+    let family = wide(format!("{PACKAGE}_{PUBLISHER_ID}"));
     let (mut count, mut len) = (0u32, 0u32);
     unsafe {
-        match GetPackagesByPackageFamily(family.as_ptr(), &mut count, std::ptr::null_mut(), &mut len, std::ptr::null_mut()) {
+        match GetPackagesByPackageFamily(family.as_ptr(), &mut count, null_mut(), &mut len, null_mut()) {
             0 => return Some(Vec::new()),
             ERROR_INSUFFICIENT_BUFFER => {}
             _ => return None,
         }
-        let mut names = vec![std::ptr::null_mut(); count as usize];
+        let mut names = vec![null_mut(); count as usize];
         let mut buffer = vec![0u16; len as usize];
         if GetPackagesByPackageFamily(family.as_ptr(), &mut count, names.as_mut_ptr(), &mut len, buffer.as_mut_ptr()) != 0 {
             return None;
@@ -522,16 +440,16 @@ fn installed_packages() -> Option<Vec<String>> {
     }
 }
 
-fn is_current(full_name: &str) -> bool {
-    full_name.eq_ignore_ascii_case(&format!("{PACKAGE}_1.0.{MANIFEST_VERSION}.0_x64__{PUBLISHER_ID}"))
-}
-
-fn is_windows_11() -> bool {
-    crate::config::reg_string(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", Some("CurrentBuildNumber")).and_then(|b| b.parse::<u32>().ok()).is_some_and(|b| b >= 22000)
+pub(crate) fn is_windows_11() -> bool {
+    let build = reg_string(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", Some("CurrentBuildNumber"));
+    build.and_then(|b| b.parse::<u32>().ok()).is_some_and(|b| b >= 22000)
 }
 
 pub fn developer_mode() -> bool {
-    machine_dword("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock", "AllowDevelopmentWithoutDevLicense") == Some(1)
+    let (key, name) = (wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock"), wide("AllowDevelopmentWithoutDevLicense"));
+    let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
+    let ok = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut size)) };
+    ok.is_ok() && value == 1
 }
 
 pub fn needs_developer_mode() -> bool {
@@ -550,14 +468,6 @@ fn stamp(exe: &Path) -> String {
     format!("{MANIFEST_VERSION}\n{}", exe.display())
 }
 
-fn item_types() -> Vec<String> {
-    crate::shell_menu::extensions().map(|e| format!(".{e}")).collect()
-}
-
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
 fn manifest(exe_name: &str, unvirtualized: bool) -> String {
     let (ns, ignorable, props, caps) = if unvirtualized {
         (
@@ -570,9 +480,9 @@ fn manifest(exe_name: &str, unvirtualized: bool) -> String {
         ("", "", "", "")
     };
     let verb = |t: &str| format!("        <desktop5:ItemType Type=\"{t}\"><desktop5:Verb Id=\"Snipping\" Clsid=\"{CLSID_TEXT}\"/></desktop5:ItemType>\n");
-    let mut types: String = item_types().iter().map(|t| verb(t)).collect();
+    let mut types: String = extensions().map(|e| verb(&format!(".{e}"))).collect();
     types.push_str(&verb("Directory\\Background"));
-    let exe = escape(exe_name);
+    let exe = exe_name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
@@ -617,27 +527,20 @@ fn manifest(exe_name: &str, unvirtualized: bool) -> String {
     )
 }
 
-fn same_asset(path: &Path, bytes: &[u8]) -> bool {
-    use std::io::Read;
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
-    if meta.file_type().is_symlink() || meta.len() != bytes.len() as u64 {
-        return false;
-    }
-    let Ok(file) = std::fs::File::open(path) else { return false };
-    let mut existing = Vec::with_capacity(bytes.len());
-    file.take(bytes.len() as u64 + 1).read_to_end(&mut existing).is_ok() && existing == bytes
-}
-
 fn write_asset(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if same_asset(path, bytes) {
+    let mut existing = Vec::with_capacity(bytes.len());
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.len() == bytes.len() as u64)
+        && File::open(path).and_then(|f| f.take(bytes.len() as u64 + 1).read_to_end(&mut existing)).is_ok()
+        && existing == bytes
+    {
         return Ok(());
     }
-    crate::convert::write_atomic(path, bytes)
+    write_atomic(path, bytes)
 }
 
 fn write_assets(folder: &Path) -> anyhow::Result<()> {
     let assets = folder.join("Assets");
-    std::fs::create_dir_all(&assets)?;
+    fs::create_dir_all(&assets)?;
     for ((name, _), bytes) in shell_assets::specs().zip(bundled_assets::PNGS) {
         write_asset(&assets.join(name), bytes)?;
     }
@@ -646,7 +549,7 @@ fn write_assets(folder: &Path) -> anyhow::Result<()> {
 }
 
 pub fn ensure_package_assets() -> anyhow::Result<()> {
-    let folder = package_dir().ok_or_else(|| anyhow::anyhow!("no LOCALAPPDATA"))?;
+    let folder = package_dir().ok_or_else(|| anyhow!("no LOCALAPPDATA"))?;
     write_assets(&folder)
 }
 
@@ -654,19 +557,17 @@ pub fn application_user_model_id() -> String {
     format!("{PACKAGE_FAMILY}!Snipping")
 }
 
-fn write_package(dir: &Path, exe_name: &str, unvirtualized: bool) -> anyhow::Result<()> {
-    write_assets(dir)?;
-    crate::convert::write_atomic(&dir.join("AppxManifest.xml"), manifest(exe_name, unvirtualized).as_bytes())?;
-    Ok(())
-}
-
 const DEPLOY_LIMIT: Duration = Duration::from_secs(120);
 
-fn settle(status: impl Fn() -> windows::core::Result<i32>, cancel: impl Fn(), limit: Duration) -> Result<i32, String> {
+fn win_err(e: windows::core::Error) -> String {
+    e.message()
+}
+
+fn settle(status: impl Fn() -> WinResult<i32>, cancel: impl Fn(), limit: Duration) -> Result<i32, String> {
     const STARTED: i32 = 0;
     let by = Instant::now() + limit;
     loop {
-        let state = status().map_err(|e| e.message())?;
+        let state = status().map_err(win_err)?;
         if state != STARTED {
             return Ok(state);
         }
@@ -678,7 +579,7 @@ fn settle(status: impl Fn() -> windows::core::Result<i32>, cancel: impl Fn(), li
     }
 }
 
-fn outcome(state: i32, result: windows::core::Result<windows::Management::Deployment::DeploymentResult>) -> Result<(), String> {
+fn outcome(state: i32, result: WinResult<DeploymentResult>) -> Result<(), String> {
     const COMPLETED: i32 = 1;
     if state == COMPLETED {
         return Ok(());
@@ -691,18 +592,18 @@ fn outcome(state: i32, result: windows::core::Result<windows::Management::Deploy
     Err(detail.filter(|d| !d.is_empty()).unwrap_or_else(|| format!("deployment ended in state {state}")))
 }
 
-fn strip_extended_prefix(text: &str) -> String {
+pub(crate) fn strip_extended_prefix(text: &str) -> String {
     text.strip_prefix(r"\\?\UNC\").map(|rest| format!(r"\\{rest}")).unwrap_or_else(|| text.strip_prefix(r"\\?\").unwrap_or(text).to_string())
 }
 
 fn uri(path: &Path) -> Result<windows::Foundation::Uri, String> {
     let text = path.to_str().ok_or_else(|| format!("{} is not a Unicode path", path.display()))?;
-    windows::Foundation::Uri::CreateUri(&windows::core::HSTRING::from(strip_extended_prefix(text))).map_err(|e| e.message())
+    windows::Foundation::Uri::CreateUri(&HSTRING::from(strip_extended_prefix(text))).map_err(win_err)
 }
-fn command_line(process: windows::Win32::Foundation::HANDLE) -> Option<String> {
+fn command_line(process: HANDLE) -> Option<String> {
     #[link(name = "ntdll")]
     unsafe extern "system" {
-        fn NtQueryInformationProcess(process: windows::Win32::Foundation::HANDLE, class: u32, info: *mut core::ffi::c_void, length: u32, returned: *mut u32) -> i32;
+        fn NtQueryInformationProcess(process: HANDLE, class: u32, info: *mut core::ffi::c_void, length: u32, returned: *mut u32) -> i32;
     }
     const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
     let mut needed = 0u32;
@@ -727,22 +628,14 @@ fn command_line(process: windows::Win32::Foundation::HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text as *const u16, bytes / 2) }))
 }
 
-fn process_image(process: windows::Win32::Foundation::HANDLE) -> Option<String> {
-    use windows::{
-        Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW},
-        core::PWSTR,
-    };
+fn process_image(process: HANDLE) -> Option<String> {
     let mut buf = vec![0u16; 32768];
     let mut len = buf.len() as u32;
     unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok()?;
     Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
-pub(crate) fn processes_named(name: &std::ffi::OsStr) -> Option<Vec<u32>> {
-    use windows::Win32::{
-        Foundation::CloseHandle,
-        System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
-    };
+pub(crate) fn processes_named(name: &OsStr) -> Option<Vec<u32>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
     let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
     let mut found = Vec::new();
@@ -758,111 +651,112 @@ pub(crate) fn processes_named(name: &std::ffi::OsStr) -> Option<Vec<u32>> {
     Some(found)
 }
 
-fn end_servers(exe_name: &std::ffi::OsStr) -> usize {
-    use windows::Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
-        System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject},
-    };
+fn end_servers(exe_name: &OsStr) {
     let Ok(exe) = std::env::current_exe() else {
-        return 0;
+        return;
     };
     let current = strip_extended_prefix(&exe.to_string_lossy());
     let me = unsafe { GetCurrentProcessId() };
-    let mut ended = 0;
     for pid in processes_named(exe_name).unwrap_or_default().into_iter().filter(|&pid| pid != me) {
         let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
         if let Ok(process) = unsafe { OpenProcess(access, false, pid) } {
             let same = process_image(process).is_some_and(|image| strip_extended_prefix(&image).eq_ignore_ascii_case(&current));
             if same {
-                let server = command_line(process).is_some_and(|c| is_server_command_line(&c));
+                let server = command_line(process).is_some_and(|line| {
+                    let wide = wide(line);
+                    let mut count = 0i32;
+                    let argv = unsafe { CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count) };
+                    if argv.is_null() {
+                        return false;
+                    }
+                    let flag = (count >= 2).then(|| unsafe { (*argv.add(1)).to_string().ok() }).flatten();
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(argv.cast())));
+                    }
+                    flag.is_some_and(|f| is_server_flag(&f))
+                });
                 if server && unsafe { TerminateProcess(process, 1) }.is_ok() {
-                    ended += 1;
                     let _ = unsafe { WaitForSingleObject(process, 5000) } == WAIT_OBJECT_0;
                 }
             }
             let _ = unsafe { CloseHandle(process) };
         }
     }
-    ended
 }
 
-fn exe_file_name() -> PathBuf {
-    std::env::current_exe().ok().and_then(|e| e.file_name().map(PathBuf::from)).unwrap_or_else(|| PathBuf::from("Snipping.exe"))
+macro_rules! finish_deploy {
+    ($op:expr) => {{
+        let op = $op.map_err(win_err)?;
+        let state = settle(|| op.Status().map(|s| s.0), || drop(op.Cancel()), DEPLOY_LIMIT)?;
+        outcome(state, op.GetResults())
+    }};
 }
 
-fn remove_installed(exe_name: &std::ffi::OsStr) -> Result<(), String> {
+fn remove_installed(exe_name: &OsStr) -> Result<(), String> {
     end_servers(exe_name);
     let installed = installed_packages().ok_or("the installed packages could not be listed")?;
     if installed.is_empty() {
         return Ok(());
     }
-    let manager = windows::Management::Deployment::PackageManager::new().map_err(|e| e.message())?;
+    let manager = PackageManager::new().map_err(win_err)?;
     for name in installed {
-        let op = manager.RemovePackageAsync(&windows::core::HSTRING::from(name.as_str())).map_err(|e| e.message())?;
-        let state = settle(|| op.Status().map(|s| s.0), || drop(op.Cancel()), DEPLOY_LIMIT)?;
-        outcome(state, op.GetResults()).map_err(|e| format!("removing {name}: {e}"))?;
+        finish_deploy!(manager.RemovePackageAsync(&HSTRING::from(name.as_str())))
+            .map_err(|e| format!("removing {name}: {e}"))?;
     }
     Ok(())
 }
 
 fn add_package(manifest: &Path, folder: &Path) -> Result<(), String> {
-    use windows::Management::Deployment::{PackageManager, RegisterPackageOptions};
-    let manager = PackageManager::new().map_err(|e| e.message())?;
-    let options = RegisterPackageOptions::new().map_err(|e| e.message())?;
-    options.SetDeveloperMode(true).map_err(|e| e.message())?;
-    options.SetExternalLocationUri(&uri(folder)?).map_err(|e| e.message())?;
-    let op = manager.RegisterPackageByUriAsync(&uri(manifest)?, &options).map_err(|e| e.message())?;
-    let state = settle(|| op.Status().map(|s| s.0), || drop(op.Cancel()), DEPLOY_LIMIT)?;
-    outcome(state, op.GetResults())
+    let manager = PackageManager::new().map_err(win_err)?;
+    let options = RegisterPackageOptions::new().map_err(win_err)?;
+    options.SetDeveloperMode(true).map_err(win_err)?;
+    options.SetExternalLocationUri(&uri(folder)?).map_err(win_err)?;
+    finish_deploy!(manager.RegisterPackageByUriAsync(&uri(manifest)?, &options))
 }
 
 fn with_runtime<T>(job: impl FnOnce() -> T) -> T {
     static MTA: std::sync::Once = std::sync::Once::new();
     MTA.call_once(|| {
-        let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
+        let _ = unsafe { CoIncrementMTAUsage() };
     });
     job()
 }
 fn register(exe: &Path) -> anyhow::Result<()> {
-    let dir = package_dir().ok_or_else(|| anyhow::anyhow!("no LOCALAPPDATA"))?;
-    let name = exe.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow::anyhow!("exe name"))?;
-    let folder = exe.parent().ok_or_else(|| anyhow::anyhow!("exe folder"))?;
+    let dir = package_dir().ok_or_else(|| anyhow!("no LOCALAPPDATA"))?;
+    let name = exe.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("exe name"))?;
+    let folder = exe.parent().ok_or_else(|| anyhow!("exe folder"))?;
     write_assets(&dir)?;
-    let _ = std::fs::remove_file(marker(&dir));
-    let manifest = dir.join("AppxManifest.xml");
+    let _ = fs::remove_file(marker(&dir));
+    let manifest_path = dir.join("AppxManifest.xml");
     let result = with_runtime(|| -> anyhow::Result<()> {
-        remove_installed(std::ffi::OsStr::new(name)).map_err(|e| anyhow::anyhow!("removing the old package: {e}"))?;
+        remove_installed(OsStr::new(name)).map_err(|e| anyhow!("removing the old package: {e}"))?;
         let mut result = Ok(());
         for unvirtualized in [true, false] {
-            write_package(&dir, name, unvirtualized)?;
-            result = add_package(&manifest, folder);
+            write_atomic(&manifest_path, manifest(name, unvirtualized).as_bytes())?;
+            result = add_package(&manifest_path, folder);
             if result.is_ok() {
                 break;
             }
         }
-        result.map_err(|e| anyhow::anyhow!("registering the package: {e}"))
+        result.map_err(|e| anyhow!("registering the package: {e}"))
     });
     result?;
-    crate::convert::write_atomic(&marker(&dir), stamp(exe).as_bytes())?;
+    write_atomic(&marker(&dir), stamp(exe).as_bytes())?;
     Ok(())
 }
 
 fn unregister(dir: &Path) {
-    if with_runtime(|| remove_installed(exe_file_name().as_os_str())).is_ok() {
-        let _ = std::fs::remove_file(marker(dir));
+    let exe_name = std::env::current_exe().ok().and_then(|e| e.file_name().map(PathBuf::from)).unwrap_or_else(|| PathBuf::from("Snipping.exe"));
+    if with_runtime(|| remove_installed(exe_name.as_os_str())).is_ok() {
+        let _ = fs::remove_file(marker(dir));
     }
 }
 
-fn marker_text(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(64 << 10).read_to_end(&mut bytes).ok()?;
-    String::from_utf8(bytes).ok()
-}
-
 fn is_registered(dir: &Path, exe: &Path) -> bool {
-    marker_text(&marker(dir)).as_deref() == Some(stamp(exe).as_str()) && installed_packages().is_none_or(|installed| installed.iter().any(|n| is_current(n)))
+    let mut bytes = Vec::new();
+    let ok = File::open(marker(dir)).and_then(|f| f.take(64 << 10).read_to_end(&mut bytes)).is_ok() && String::from_utf8(bytes).as_deref() == Ok(stamp(exe).as_str());
+    let current = format!("{PACKAGE}_1.0.{MANIFEST_VERSION}.0_x64__{PUBLISHER_ID}");
+    ok && installed_packages().is_none_or(|installed| installed.iter().any(|n| n.eq_ignore_ascii_case(&current)))
 }
 
 fn is_left(dir: &Path) -> bool {
@@ -873,17 +767,17 @@ pub fn active() -> bool {
     let (Some(dir), Ok(exe)) = (package_dir(), std::env::current_exe()) else {
         return false;
     };
-    PENDING.load(std::sync::atomic::Ordering::SeqCst) == 0 && is_registered(&dir, &exe)
+    PENDING.load(Ordering::SeqCst) == 0 && is_registered(&dir, &exe)
 }
 
-static PKG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PKG_LOCK: Mutex<()> = Mutex::new(());
+static PENDING: AtomicUsize = AtomicUsize::new(0);
 
 pub fn prepare_package(enabled: bool) {
     let Some(dir) = package_dir() else {
         return;
     };
-    let _guard = PKG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock(&PKG_LOCK);
     if enabled {
         if write_assets(&dir).is_err() {
             return;
@@ -895,47 +789,41 @@ pub fn prepare_package(enabled: bool) {
             return;
         }
         let _ = register(&exe);
-    } else if !has_identity() && is_left(&dir) && with_runtime(|| remove_installed(exe_file_name().as_os_str())).is_ok() {
-        let _ = std::fs::remove_file(marker(&dir));
+    } else if !has_identity() && is_left(&dir) {
+        unregister(&dir);
     }
+}
+
+fn spawn_sync(job: impl FnOnce() + Send + 'static) {
+    PENDING.fetch_add(1, Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let guard = lock(&PKG_LOCK);
+        job();
+        drop(guard);
+        PENDING.fetch_sub(1, Ordering::SeqCst);
+    });
 }
 
 pub fn sync(enabled: bool) {
     let Some(dir) = package_dir() else { return };
+    if has_identity() {
+        return;
+    }
     if enabled {
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
+        let Ok(exe) = std::env::current_exe() else { return };
         if !is_windows_11() || !developer_mode() || active() {
             return;
         }
-        if has_identity() {
-            return;
-        }
-        PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        std::thread::spawn(move || {
-            let guard = PKG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if crate::shell_menu::wants_modern() {
-                let result = if is_registered(&dir, &exe) { Ok(()) } else { register(&exe) };
-                if result.is_ok() {
-                    crate::shell_menu::package_took_over();
-                }
+        spawn_sync(move || {
+            if wants_modern() && (is_registered(&dir, &exe) || register(&exe).is_ok()) {
+                package_took_over();
             }
-            drop(guard);
-            PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
-    } else if PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 || is_left(&dir) {
-        if has_identity() {
-            return;
-        }
-        PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        std::thread::spawn(move || {
-            let guard = PKG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if !crate::shell_menu::wants_modern() && is_left(&dir) {
+    } else if PENDING.load(Ordering::SeqCst) > 0 || is_left(&dir) {
+        spawn_sync(move || {
+            if !wants_modern() && is_left(&dir) {
                 unregister(&dir);
             }
-            drop(guard);
-            PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
     }
 }

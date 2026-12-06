@@ -1,6 +1,6 @@
 use std::f32::consts::TAU;
 
-use tiny_skia::{Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap, Point, Shader, SpreadMode, Stroke, Transform};
+use tiny_skia::*;
 
 const TILE_TOP: [u8; 3] = [20, 184, 170];
 const TILE_BOTTOM: [u8; 3] = [59, 120, 245];
@@ -26,7 +26,7 @@ fn squircle(x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Path> {
     pb.finish()
 }
 
-fn solid(c: [u8; 3], a: u8) -> Paint<'static> {
+pub(crate) fn paint(c: [u8; 3], a: u8) -> Paint<'static> {
     let mut p = Paint::default();
     p.set_color_rgba8(c[0], c[1], c[2], a);
     p.anti_alias = true;
@@ -57,7 +57,7 @@ pub fn draw(pix: &mut Pixmap) {
         };
         pix.fill_path(&tile, &p, FillRule::Winding, id, None);
         let edge = Stroke { width: (s / 128.0).max(1.0), ..Default::default() };
-        pix.stroke_path(&tile, &solid([255, 255, 255], 46), &edge, id, None);
+        pix.stroke_path(&tile, &paint([255, 255, 255], 46), &edge, id, None);
     }
 
     let m = 0.27 * s;
@@ -70,11 +70,11 @@ pub fn draw(pix: &mut Pixmap) {
         pb.line_to(cx, cy);
         pb.line_to(cx, cy + dy * arm);
         if let Some(path) = pb.finish() {
-            pix.stroke_path(&path, &solid(GLYPH, 255), &stroke, id, None);
+            pix.stroke_path(&path, &paint(GLYPH, 255), &stroke, id, None);
         }
     }
     if let Some(dot) = PathBuilder::from_circle(s / 2.0, s / 2.0, 0.062 * s) {
-        pix.fill_path(&dot, &solid(GLYPH, 255), FillRule::Winding, id, None);
+        pix.fill_path(&dot, &paint(GLYPH, 255), FillRule::Winding, id, None);
     }
 }
 

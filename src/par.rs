@@ -50,7 +50,7 @@ struct State {
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
-fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -140,6 +140,23 @@ fn pool() -> &'static Pool {
 }
 
 fn spawn(helper: Job) {
+    enqueue(helper, false);
+}
+
+pub(crate) fn spawn_value<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> std::sync::mpsc::Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let priority = callers_priority();
+    enqueue(
+        Box::new(move || {
+            set_priority(priority);
+            let _ = tx.send(job());
+        }),
+        true,
+    );
+    rx
+}
+
+fn enqueue(helper: Job, run_if_empty: bool) {
     let pool = pool();
     let start = {
         let mut s = lock(&pool.state);
@@ -152,7 +169,14 @@ fn spawn(helper: Job) {
     };
     pool.wake.notify_one();
     if start && thread::Builder::new().name("snipping-par".into()).spawn(move || serve(pool)).is_err() {
-        lock(&pool.state).alive -= 1;
+        let fallback = {
+            let mut s = lock(&pool.state);
+            s.alive -= 1;
+            (run_if_empty && s.alive == 0).then(|| s.queue.pop_back()).flatten()
+        };
+        if let Some(run) = fallback {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        }
     }
 }
 
@@ -180,45 +204,48 @@ pub fn rows<T: Send>(data: &mut [T], row_len: usize, f: impl Fn(usize, &mut [T])
     if row_len == 0 || data.is_empty() {
         return;
     }
-    let n_rows = data.len() / row_len;
-    let t = workers().min(n_rows);
-    if t <= 1 || std::mem::size_of_val(data) < MIN_PARALLEL_BYTES {
-        for (y, row) in data.chunks_exact_mut(row_len).enumerate() {
-            f(y, row);
+    let bytes = std::mem::size_of_val(data);
+    let (threads, per) = row_bands(data.len() / row_len, bytes);
+    each_band(data.chunks_mut(per * row_len), threads, |block, chunk| {
+        for (i, row) in chunk.chunks_exact_mut(row_len).enumerate() {
+            f(block * per + i, row);
         }
-        return;
-    }
-    let per = n_rows.div_ceil(t * 4).max(1);
-    let queue = Mutex::new(data.chunks_mut(per * row_len).enumerate());
-    let work = || {
-        while let Some((block, chunk)) = queue.lock().ok().and_then(|mut q| q.next()) {
-            for (i, row) in chunk.chunks_exact_mut(row_len).enumerate() {
-                f(block * per + i, row);
-            }
-        }
-    };
-    share(t - 1, &work, &spawn);
+    });
+}
+
+pub(crate) fn row_bands(rows: usize, bytes: usize) -> (usize, usize) {
+    let threads = band_workers(rows, bytes);
+    let per = if threads == 1 { rows } else { rows.div_ceil(threads * 4) };
+    (threads, per.max(1))
+}
+
+fn band_workers(bands: usize, bytes: usize) -> usize {
+    if bytes < MIN_PARALLEL_BYTES { 1 } else { workers().min(bands).max(1) }
 }
 
 pub fn bands<T: Send>(data: &mut [T], band_len: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     if band_len == 0 || data.is_empty() {
         return;
     }
-    let n = data.len().div_ceil(band_len);
-    let t = workers().min(n);
-    if t <= 1 || std::mem::size_of_val(data) < MIN_PARALLEL_BYTES {
-        for (i, band) in data.chunks_mut(band_len).enumerate() {
-            f(i, band);
+    let threads = band_workers(data.len().div_ceil(band_len), std::mem::size_of_val(data));
+    each_band(data.chunks_mut(band_len), threads, f);
+}
+
+pub(crate) fn each_band<I: Iterator + Send>(chunks: I, threads: usize, f: impl Fn(usize, I::Item) + Sync) {
+    let chunks = chunks.enumerate();
+    if threads == 1 {
+        for (i, chunk) in chunks {
+            f(i, chunk);
         }
         return;
     }
-    let queue = Mutex::new(data.chunks_mut(band_len).enumerate());
+    let queue = Mutex::new(chunks);
     let work = || {
-        while let Some((i, band)) = queue.lock().ok().and_then(|mut q| q.next()) {
-            f(i, band);
+        while let Some((i, chunk)) = queue.lock().ok().and_then(|mut q| q.next()) {
+            f(i, chunk);
         }
     };
-    share(t - 1, &work, &spawn);
+    share(threads - 1, &work, &spawn);
 }
 
 pub fn ranges<R: Send>(n: usize, min_per_thread: usize, f: impl Fn(std::ops::Range<usize>) -> R + Sync) -> Vec<R> {
@@ -240,7 +267,7 @@ pub fn ranges<R: Send>(n: usize, min_per_thread: usize, f: impl Fn(std::ops::Ran
             }
             mine.push((i, f(a..b)));
         }
-        done.lock().unwrap_or_else(PoisonError::into_inner).append(&mut mine);
+        lock(&done).append(&mut mine);
     };
     share(t - 1, &work, &spawn);
     let mut done = done.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -248,80 +275,164 @@ pub fn ranges<R: Send>(n: usize, min_per_thread: usize, f: impl Fn(std::ops::Ran
     done.into_iter().map(|(_, r)| r).collect()
 }
 
+pub(crate) fn parallel_pair<A: Send, B: Send>(first: impl FnOnce() -> A + Send, second: impl FnOnce() -> B + Send, lightweight: bool) -> (A, B) {
+    let a = Mutex::new((Some(first), None));
+    let b = Mutex::new((Some(second), None));
+    let run = |first_slot| {
+        if first_slot {
+            let mut a = lock(&a);
+            if let Some(f) = a.0.take() {
+                a.1 = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+            }
+        } else {
+            let mut b = lock(&b);
+            if let Some(f) = b.0.take() {
+                b.1 = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)));
+            }
+        }
+    };
+    if lightweight {
+        each_band([true, false].into_iter(), 2, |_, first_slot| run(first_slot));
+    } else {
+        ranges(2, 1, |slots| slots.for_each(|slot| run(slot == 0)));
+    }
+    let a = a.into_inner().unwrap_or_else(PoisonError::into_inner).1.unwrap().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    let b = b.into_inner().unwrap_or_else(PoisonError::into_inner).1.unwrap().unwrap_or_else(|e| std::panic::resume_unwind(e));
+    (a, b)
+}
+
 pub fn blur_rgba(data: &mut [u8], w: usize, h: usize, radius: usize) {
-    if w == 0 || h == 0 || radius == 0 || data.len() != w * h * 4 {
+    if w == 0 || h == 0 || radius == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(data.len()) {
         return;
     }
     let mut tmp = vec![0u8; data.len()];
+    let rb = w * 4;
     for _ in 0..3 {
-        box_h(data, &mut tmp, w, radius);
+        rows(&mut tmp, rb, |y, row| blur_row(&data[y * rb..(y + 1) * rb], row, radius));
         box_v(&tmp, data, w, h, radius);
     }
 }
 
-fn box_h(src: &[u8], dst: &mut [u8], w: usize, r: usize) {
-    let row_bytes = w * 4;
-    rows(dst, row_bytes, |y, row| {
-        blur_row(&src[y * row_bytes..(y + 1) * row_bytes], row, r);
-    });
+const RECIP_BITS: u32 = 40;
+const RECIP_MAX_R: usize = 32_767;
+
+fn blur_recip(win: u64) -> u64 {
+    (1u64 << RECIP_BITS).div_ceil(win)
+}
+
+fn span_weights(pos: usize, r: usize, len: usize) -> (u64, std::ops::Range<usize>, u64) {
+    let win = (r as u64).saturating_mul(2).saturating_add(1);
+    if len <= 1 {
+        return (win, 0..0, 0);
+    }
+    let lo = pos as i128 - r as i128;
+    let hi = pos as i128 + r as i128;
+    let left_end = hi.min(0);
+    let c0 = if lo <= left_end { (left_end - lo + 1) as u64 } else { 0 };
+    let mid_lo = lo.max(1) as usize;
+    let mid_hi = hi.min((len - 2) as i128);
+    let mid = if (mid_lo as i128) <= mid_hi { mid_lo..(mid_hi as usize + 1) } else { 0..0 };
+    let right_start = lo.max((len - 1) as i128);
+    let c_last = if hi >= right_start { (hi - right_start + 1) as u64 } else { 0 };
+    (c0, mid, c_last)
 }
 
 fn box_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
     let row_bytes = w * 4;
-    let win = (2 * r + 1) as u32;
+    let win = (r as u64).saturating_mul(2).saturating_add(1);
     let half = win / 2;
     let band_rows = if dst.len() < MIN_PARALLEL_BYTES || workers() <= 1 { h } else { h.div_ceil(workers() * 2).max(r.saturating_mul(2).max(32)) };
+    let r_signed = r.min(isize::MAX as usize) as isize;
+    let row_slice = |y: isize| -> &[u8] { &src[y.clamp(0, h as isize - 1) as usize * row_bytes..][..row_bytes] };
     bands(dst, band_rows * row_bytes, |band_idx, chunk| {
         let y0 = band_idx * band_rows;
         let count = chunk.len() / row_bytes;
-        let mut sum = vec![0u32; row_bytes];
-        let row_slice = |y: isize| -> &[u8] {
-            let y = y.clamp(0, h as isize - 1) as usize;
-            &src[y * row_bytes..(y + 1) * row_bytes]
-        };
-        for dy in -(r as isize)..=(r as isize) {
-            for (s, &v) in sum.iter_mut().zip(row_slice(y0 as isize + dy)) {
-                *s += v as u32;
-            }
-        }
-        for i in 0..count {
-            let y = (y0 + i) as isize;
-            let out = &mut chunk[i * row_bytes..(i + 1) * row_bytes];
-            for (o, &s) in out.iter_mut().zip(&sum) {
-                *o = ((s + half) / win) as u8;
-            }
-            if i + 1 < count {
-                let add = row_slice(y + r as isize + 1);
-                let sub = row_slice(y - r as isize);
-                for ((s, &a), &b) in sum.iter_mut().zip(add).zip(sub) {
-                    *s = *s + a as u32 - b as u32;
+        let (c0, mid, c_last) = span_weights(y0, r, h);
+        macro_rules! pass_v {
+            ($t:ty, $s:ident, $px:expr) => {{
+                let mut sum = vec![0 as $t; row_bytes];
+                for (d, &v) in sum.iter_mut().zip(row_slice(0)) {
+                    *d = c0 as $t * <$t>::from(v);
                 }
-            }
+                for dy in mid {
+                    for (d, &v) in sum.iter_mut().zip(row_slice(dy as isize)) {
+                        *d += <$t>::from(v);
+                    }
+                }
+                if c_last > 0 {
+                    for (d, &v) in sum.iter_mut().zip(row_slice((h - 1) as isize)) {
+                        *d += c_last as $t * <$t>::from(v);
+                    }
+                }
+                for i in 0..count {
+                    let y = (y0 + i) as isize;
+                    let out = &mut chunk[i * row_bytes..(i + 1) * row_bytes];
+                    for (o, &$s) in out.iter_mut().zip(&sum) {
+                        *o = $px;
+                    }
+                    if i + 1 < count {
+                        let (add, sub) = (row_slice(y + r_signed + 1), row_slice(y - r_signed));
+                        for ((d, &a), &b) in sum.iter_mut().zip(add).zip(sub) {
+                            *d = *d + <$t>::from(a) - <$t>::from(b);
+                        }
+                    }
+                }
+            }};
+        }
+        if r <= RECIP_MAX_R {
+            let (half32, inv) = (half as u32, blur_recip(win));
+            pass_v!(u32, s, ((u64::from(s + half32) * inv) >> RECIP_BITS) as u8);
+        } else {
+            pass_v!(u64, s, ((s + half) / win) as u8);
         }
     });
 }
 
 fn blur_row(src: &[u8], dst: &mut [u8], r: usize) {
     let w = src.len() / 4;
-    let win = (2 * r + 1) as u32;
-    let px = |i: isize| -> [u32; 4] {
-        let i = i.clamp(0, w as isize - 1) as usize * 4;
-        [src[i] as u32, src[i + 1] as u32, src[i + 2] as u32, src[i + 3] as u32]
-    };
-    let mut sum = [0u32; 4];
-    for i in -(r as isize)..=(r as isize) {
-        let p = px(i);
+    let win = (r as u64).saturating_mul(2).saturating_add(1);
+    let half = win / 2;
+    let r_signed = r.min(isize::MAX as usize) as isize;
+    let (c0, mid, c_last) = span_weights(0, r, w);
+    let mut sum = [0u64; 4];
+    for k in 0..4 {
+        sum[k] = c0 * u64::from(src[k]);
+    }
+    for dx in mid {
+        let p = dx * 4;
         for k in 0..4 {
-            sum[k] += p[k];
+            sum[k] += u64::from(src[p + k]);
         }
     }
-    for x in 0..w {
+    if c_last > 0 {
+        let p = (w - 1) * 4;
         for k in 0..4 {
-            dst[x * 4 + k] = ((sum[k] + win / 2) / win) as u8;
+            sum[k] += c_last * u64::from(src[p + k]);
         }
-        let (add, sub) = (px(x as isize + r as isize + 1), px(x as isize - r as isize));
-        for k in 0..4 {
-            sum[k] = sum[k] + add[k] - sub[k];
-        }
+    }
+    let px = |i: isize| -> [u64; 4] {
+        let p = i.clamp(0, w as isize - 1) as usize * 4;
+        [u64::from(src[p]), u64::from(src[p + 1]), u64::from(src[p + 2]), u64::from(src[p + 3])]
+    };
+    macro_rules! pass_h {
+        ($init:expr, $t:ty, $s:ident, $px:expr) => {{
+            let mut sum: [$t; 4] = $init;
+            for x in 0..w {
+                for k in 0..4 {
+                    let $s = sum[k];
+                    dst[x * 4 + k] = $px;
+                }
+                let (add, sub) = (px(x as isize + r_signed + 1), px(x as isize - r_signed));
+                for k in 0..4 {
+                    sum[k] = sum[k] + add[k] as $t - sub[k] as $t;
+                }
+            }
+        }};
+    }
+    if r <= RECIP_MAX_R {
+        let (half32, inv) = (half as u32, blur_recip(win));
+        pass_h!(sum.map(|v| v as u32), u32, s, ((u64::from(s + half32) * inv) >> RECIP_BITS) as u8);
+    } else {
+        pass_h!(sum, u64, s, ((s + half) / win) as u8);
     }
 }

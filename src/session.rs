@@ -1,22 +1,10 @@
-use std::{
-    cell::RefCell,
-    sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
-};
-use windows::{
-    Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
-        System::{
-            LibraryLoader::GetModuleHandleW,
-            Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy},
-        },
-        UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, ENDSESSION_CLOSEAPP, GetMessageW, LoadIconW, MSG, RegisterClassExW, TranslateMessage, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
-            WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
-        },
-    },
-    core::{PCWSTR, w},
-};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
 
 const GRACE: Duration = Duration::from_secs(25);
 
@@ -53,39 +41,21 @@ fn start(hooks: Hooks, made: impl FnOnce(Option<isize>) + Send + 'static) {
         let hwnd = window();
         made(hwnd.map(|h| h.0 as isize));
         if hwnd.is_some() {
-            pump();
+            let mut msg = MSG::default();
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
         }
     });
 }
 
 fn window() -> Option<HWND> {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    let hinst = unsafe { GetModuleHandleW(None) }.ok().map(|h| HINSTANCE(h.0))?;
-    ONCE.call_once(|| unsafe {
-        let icon = LoadIconW(Some(hinst), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default();
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst,
-            hIcon: icon,
-            hIconSm: icon,
-            lpszClassName: w!("SnippingSession"),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-    });
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let hinst = crate::menu::register_class(&ONCE, w!("SnippingSession"), Some(wndproc), None, true)?;
     unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("SnippingSession"), w!("Snipping"), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst), None) }.ok()
-}
-
-fn pump() {
-    let mut msg = MSG::default();
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    }
 }
 
 fn with<R>(f: impl FnOnce(&Hooks) -> R) -> Option<R> {

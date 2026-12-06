@@ -1,9 +1,16 @@
-use crate::convert::{Kind, Params, ResizeFilter, ResizeMode, check_size};
+use crate::convert::{self, Kind, Params, check_size, pixel_buffer, pixel_capacity};
 use anyhow::{Context, Result, anyhow, bail};
-use std::{
-    io::{BufReader, Seek, SeekFrom, Write},
-    path::Path,
-};
+use std::borrow::Cow;
+use std::error::Error;
+use std::fmt;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+
+pub(crate) fn le24(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([b[i], b[i + 1], b[i + 2], 0])
+}
 
 const MAX_FRAMES: usize = 4000;
 const MAX_BYTES: u64 = 512 << 20;
@@ -70,13 +77,6 @@ enum Sniff {
     Avif,
 }
 
-fn sniff(path: &Path) -> Option<Sniff> {
-    use std::io::Read;
-    let mut head = [0u8; 16];
-    let n = std::fs::File::open(path).ok()?.read(&mut head).ok()?;
-    sniff_head(&head[..n])
-}
-
 fn sniff_head(head: &[u8]) -> Option<Sniff> {
     if head.starts_with(b"GIF8") {
         Some(Sniff::Gif)
@@ -90,67 +90,64 @@ fn sniff_head(head: &[u8]) -> Option<Sniff> {
 }
 
 pub fn is_animated(path: &Path) -> bool {
-    std::fs::File::open(path).is_ok_and(|f| animated_in(&mut BufReader::new(f)))
+    File::open(path).is_ok_and(|f| animated_in(&mut BufReader::new(f)))
 }
 
-pub fn animated_in<R: std::io::BufRead + std::io::Seek>(r: &mut R) -> bool {
+pub fn animated_in<R: BufRead + Seek>(r: &mut R) -> bool {
     let mut head = [0u8; 32];
     let Ok(n) = r.read(&mut head) else {
         return false;
     };
     let head = &head[..n];
-    if head.starts_with(b"GIF8") {
-        r.seek_relative(-(n as i64)).is_ok() && gif_has_two_pictures(r)
-    } else if head.len() >= 21 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
-        &head[12..16] == b"VP8X" && head[20] & 0x02 != 0
-    } else {
-        head.len() >= 12 && &head[4..8] == b"ftyp" && &head[8..12] == b"avis"
+    match sniff_head(head) {
+        Some(Sniff::Gif) if r.seek_relative(-(n as i64)).is_ok() => {
+            let mut budget = Budget::SCAN;
+            gif_scan(r, 2, false, &mut budget).0 == 2 || budget.spent()
+        }
+        Some(Sniff::Webp) => head.len() >= 21 && &head[12..16] == b"VP8X" && head[20] & 0x02 != 0,
+        Some(Sniff::Avif) => &head[8..12] == b"avis",
+        _ => false,
     }
 }
 
 pub fn canvas_size(path: &Path) -> Option<(u32, u32)> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = File::open(path).ok()?;
     let mut head = [0u8; 30];
     let n = f.read(&mut head).ok()?;
     let head = &head[..n];
-    if head.len() >= 10 && head.starts_with(b"GIF8") {
-        let side = |i: usize| u16::from_le_bytes([head[i], head[i + 1]]) as u32;
-        Some((side(6), side(8)))
-    } else if head.len() >= 30 && &head[..4] == b"RIFF" && &head[8..16] == b"WEBPVP8X" {
-        let side = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], 0]) + 1;
-        Some((side(24), side(27)))
-    } else if head.len() >= 12 && &head[4..8] == b"ftyp" && matches!(&head[8..12], b"avif" | b"avis") {
-        avif_canvas(&mut BufReader::new(f))
-    } else {
-        None
+    match sniff_head(head)? {
+        Sniff::Gif if head.len() >= 10 => Some((u16::from_le_bytes([head[6], head[7]]) as u32, u16::from_le_bytes([head[8], head[9]]) as u32)),
+        Sniff::Webp if head.get(12..16) == Some(b"VP8X") => webp_extended_size(head),
+        Sniff::Avif => avif_canvas(&mut BufReader::new(f)),
+        _ => None,
     }
 }
 
 pub(crate) fn webp_size(path: &Path) -> Option<(u32, u32)> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = File::open(path).ok()?;
     let mut head = [0u8; 64];
     let n = f.read(&mut head).ok()?;
     let head = &head[..n];
-    if head.len() < 20 || &head[..4] != b"RIFF" || &head[8..12] != b"WEBP" {
+    if head.len() < 20 || !matches!(sniff_head(head), Some(Sniff::Webp)) {
         return None;
     }
-    let size = |i: usize| u32::from_le_bytes([head[i + 4], head[i + 5], head[i + 6], head[i + 7]]) as usize;
-    let body_end = 20usize.saturating_add(size(12)).min(head.len());
+    let size = u32::from_le_bytes([head[16], head[17], head[18], head[19]]) as usize;
+    let body_end = 20usize.saturating_add(size).min(head.len());
     match &head[12..16] {
-        b"VP8X" if head.len() >= 30 && size(12) >= 10 => {
-            let side = |i: usize| u32::from_le_bytes([head[i], head[i + 1], head[i + 2], 0]) + 1;
-            Some((side(24), side(27)))
-        }
+        b"VP8X" if size >= 10 => webp_extended_size(head),
         b"VP8 " => webp_picture_size(head.get(20..body_end)?, true),
         b"VP8L" => webp_picture_size(head.get(20..body_end)?, false),
         _ => None,
     }
 }
+
+pub(crate) fn webp_extended_size(head: &[u8]) -> Option<(u32, u32)> {
+    head.get(24..30).map(|b| (le24(b, 0) + 1, le24(b, 3) + 1))
+}
+
 const AVIF_PATH: [&[u8; 4]; 6] = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"];
 
-fn avif_canvas<R: std::io::Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
+fn avif_canvas<R: Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
     let end = r.seek(SeekFrom::End(0)).ok()?;
     r.seek(SeekFrom::Start(0)).ok()?;
     let (mut boxes, mut largest) = (0, None);
@@ -158,7 +155,7 @@ fn avif_canvas<R: std::io::Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
     largest
 }
 
-fn avif_boxes<R: std::io::Read + Seek>(r: &mut R, end: u64, depth: usize, boxes: &mut u32, largest: &mut Option<(u32, u32)>) -> Option<()> {
+fn avif_boxes<R: Read + Seek>(r: &mut R, end: u64, depth: usize, boxes: &mut u32, largest: &mut Option<(u32, u32)>) -> Option<()> {
     let mut at = r.stream_position().ok()?;
     while at + 8 <= end {
         *boxes += 1;
@@ -236,7 +233,7 @@ impl Budget {
     }
 }
 
-fn skip_sub_blocks<R: std::io::Read + std::io::Seek>(r: &mut R, budget: &mut Budget) -> bool {
+fn skip_sub_blocks<R: Read + Seek>(r: &mut R, budget: &mut Budget) -> bool {
     loop {
         if !budget.block(1) {
             return false;
@@ -254,58 +251,63 @@ fn skip_sub_blocks<R: std::io::Read + std::io::Seek>(r: &mut R, budget: &mut Bud
     }
 }
 
-fn skip_image_data<R: std::io::Read + std::io::Seek>(r: &mut R, budget: &mut Budget) -> bool {
-    if !budget.bytes(2) {
-        return false;
-    }
-    let mut head = [0u8; 2];
-    r.read_exact(&mut head).is_ok() && budget.bytes(head[1] as u64) && r.seek_relative(head[1] as i64).is_ok() && skip_sub_blocks(r, budget)
-}
-
-fn gif_has_two_pictures<R: std::io::Read + std::io::Seek>(r: &mut R) -> bool {
-    let mut budget = Budget::SCAN;
-    gif_pictures_in(r, 2, &mut budget) == 2 || budget.spent()
-}
-
-fn gif_pictures<R: std::io::Read + std::io::Seek>(r: &mut R, limit: usize) -> (usize, bool) {
-    let mut budget = Budget::DECODE;
-    let pictures = gif_pictures_in(r, limit, &mut budget);
-    (pictures, !budget.spent())
-}
-
-fn gif_pictures_in<R: std::io::Read + std::io::Seek>(r: &mut R, limit: usize, budget: &mut Budget) -> usize {
+fn gif_scan<R: Read + Seek>(r: &mut R, limit: usize, want_plays: bool, budget: &mut Budget) -> (usize, u32) {
     let mut screen = [0u8; 13];
-    if r.read_exact(&mut screen).is_err() {
-        return 0;
+    let table = |flags: u8| if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0 };
+    if r.read_exact(&mut screen).is_err() || !budget.bytes(13 + table(screen[10]) as u64) || r.seek_relative(table(screen[10])).is_err() {
+        return (0, 1);
     }
-    let table = |flags: u8| {
-        if flags & 0x80 != 0 { 3 << ((flags & 7) + 1) } else { 0 }
-    };
-    if !budget.bytes(13 + table(screen[10]) as u64) || r.seek_relative(table(screen[10])).is_err() {
-        return 0;
-    }
-    let mut pictures = 0;
+    let (mut pictures, mut plays) = (0, None);
     while pictures < limit && !budget.spent() {
-        let mut block = [0u8; 1];
-        if r.read_exact(&mut block).is_err() {
+        let mut head = [0u8; 2];
+        if r.read_exact(&mut head[..1]).is_err() {
             break;
         }
-        match block[0] {
+        match head[0] {
             0x21 => {
-                let mut label = [0u8; 1];
-                if !budget.bytes(2) || r.read_exact(&mut label).is_err() || !skip_sub_blocks(r, budget) {
+                if !budget.bytes(2) || r.read_exact(&mut head[1..]).is_err() {
+                    break;
+                }
+                if want_plays && plays.is_none() && head[1] == 0xFF {
+                    let mut buf = [0u8; 255];
+                    let mut sub = |buf: &mut [u8; 255]| -> Option<usize> {
+                        let mut n = [0u8; 1];
+                        (budget.block(1) && r.read_exact(&mut n).is_ok()).then_some(())?;
+                        if n[0] == 0 {
+                            return Some(0);
+                        }
+                        (budget.bytes(n[0] as u64) && r.read_exact(&mut buf[..n[0] as usize]).is_ok()).then_some(n[0] as usize)
+                    };
+                    let Some(n) = sub(&mut buf) else { break };
+                    if n == 0 {
+                        continue;
+                    }
+                    if matches!(&buf[..n], b"NETSCAPE2.0" | b"ANIMEXTS1.0") {
+                        let Some(m) = sub(&mut buf) else { break };
+                        if m == 0 {
+                            continue;
+                        }
+                        if m >= 3 && buf[0] == 1 {
+                            let count = u16::from_le_bytes([buf[1], buf[2]]) as u32;
+                            plays = Some(if count == 0 { 0 } else { count + 1 });
+                        }
+                    }
+                }
+                if !skip_sub_blocks(r, budget) {
                     break;
                 }
             }
             0x2C => {
-                let mut d = [0u8; 9];
-                if r.read_exact(&mut d).is_err() {
-                    break;
-                }
-                if !budget.bytes(10 + table(d[8]) as u64) || r.seek_relative(table(d[8])).is_err() {
-                    break;
-                }
-                if !skip_image_data(r, budget) {
+                let (mut d, mut lzw) = ([0u8; 9], [0u8; 2]);
+                if r.read_exact(&mut d).is_err()
+                    || !budget.bytes(10 + table(d[8]) as u64)
+                    || r.seek_relative(table(d[8])).is_err()
+                    || !budget.bytes(2)
+                    || r.read_exact(&mut lzw).is_err()
+                    || !budget.bytes(lzw[1] as u64)
+                    || r.seek_relative(lzw[1] as i64).is_err()
+                    || !skip_sub_blocks(r, budget)
+                {
                     break;
                 }
                 pictures += 1;
@@ -313,74 +315,18 @@ fn gif_pictures_in<R: std::io::Read + std::io::Seek>(r: &mut R, limit: usize, bu
             _ => break,
         }
     }
-    pictures
-}
-
-fn gif_plays<R: std::io::Read + std::io::Seek>(r: &mut R) -> u32 {
-    let mut budget = Budget::DECODE;
-    gif_plays_in(r, &mut budget)
-}
-
-fn gif_plays_in<R: std::io::Read + std::io::Seek>(r: &mut R, budget: &mut Budget) -> u32 {
-    let mut screen = [0u8; 13];
-    if r.read_exact(&mut screen).is_err() || (screen[10] & 0x80 != 0 && r.seek_relative(3 << ((screen[10] & 7) + 1)).is_err()) {
-        return 1;
-    }
-    loop {
-        if budget.spent() {
-            return 1;
-        }
-        let mut block = [0u8; 2];
-        if r.read_exact(&mut block[..1]).is_err() {
-            return 1;
-        }
-        match block[0] {
-            0x21 => {
-                if r.read_exact(&mut block[1..]).is_err() {
-                    return 1;
-                }
-                if block[1] == 0xFF {
-                    let mut n = [0u8; 1];
-                    if r.read_exact(&mut n).is_err() {
-                        return 1;
-                    }
-                    let mut id = [0u8; 255];
-                    let id = &mut id[..n[0] as usize];
-                    if r.read_exact(id).is_err() {
-                        return 1;
-                    }
-                    if matches!(&*id, b"NETSCAPE2.0" | b"ANIMEXTS1.0") {
-                        let mut sub = [0u8; 4];
-                        if r.read_exact(&mut sub).is_err() || sub[0] < 3 || sub[1] != 1 {
-                            return 1;
-                        }
-                        let n = u16::from_le_bytes([sub[2], sub[3]]) as u32;
-                        return if n == 0 { 0 } else { n + 1 };
-                    }
-                }
-                if !skip_sub_blocks(r, budget) {
-                    return 1;
-                }
-            }
-            0x2C => {
-                let mut d = [0u8; 9];
-                if r.read_exact(&mut d).is_err() || (d[8] & 0x80 != 0 && r.seek_relative(3 << ((d[8] & 7) + 1)).is_err()) {
-                    return 1;
-                }
-                if !skip_image_data(r, budget) {
-                    return 1;
-                }
-            }
-            _ => return 1,
-        }
-    }
+    (pictures, plays.unwrap_or(1))
 }
 
 pub fn decode(path: &Path, sink: &mut dyn Sink, stop: &Stop) -> Result<bool> {
-    if sniff(path).is_none() {
+    let mut head = [0u8; 16];
+    let Ok(n) = File::open(path).and_then(|mut f| f.read(&mut head)) else {
+        return Ok(false);
+    };
+    if sniff_head(&head[..n]).is_none() {
         return Ok(false);
     }
-    crate::convert::decode_animation(path, sink, stop)
+    convert::decode_animation(path, sink, stop)
 }
 
 pub(crate) fn decode_bytes(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
@@ -393,12 +339,11 @@ pub(crate) fn decode_bytes(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
 }
 
 fn gif(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
-    gif_walked(bytes, sink, gif_pictures(&mut std::io::Cursor::new(bytes), MAX_FRAMES + 1))
-}
-
-fn gif_walked(bytes: &[u8], sink: &mut dyn Sink, (pictures, whole): (usize, bool)) -> Result<bool> {
     use image::{AnimationDecoder, ImageDecoder, codecs::gif::GifDecoder};
-    let mut decoder = GifDecoder::new(std::io::Cursor::new(bytes)).map_err(|e| anyhow!("GIF: {e}"))?;
+    let mut budget = Budget::DECODE;
+    let (pictures, plays) = gif_scan(&mut Cursor::new(bytes), MAX_FRAMES + 1, true, &mut budget);
+    let whole = !budget.spent();
+    let mut decoder = GifDecoder::new(Cursor::new(bytes)).map_err(|e| anyhow!("GIF: {e}"))?;
     let (w, h) = decoder.dimensions();
     check_size(w, h)?;
     let mut limits = image::Limits::no_limits();
@@ -410,7 +355,6 @@ fn gif_walked(bytes: &[u8], sink: &mut dyn Sink, (pictures, whole): (usize, bool
     if pictures >= 2 {
         check(w, h, pictures)?;
     }
-    let plays = gif_plays(&mut std::io::Cursor::new(bytes));
     let mut held = Held::new(sink, w, h, plays);
     for frame in decoder.into_frames() {
         let frame = frame.map_err(|e| match e {
@@ -438,82 +382,79 @@ fn webp(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
         return Ok(false);
     }
     check(w, h, n)?;
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| webp_frames(bytes, sink))).unwrap_or_else(|_| Err(anyhow!("WebP: the file is damaged")))
+    catch_unwind(AssertUnwindSafe(|| webp_frames(webp_riff(bytes), sink))).unwrap_or_else(|_| Err(anyhow!("WebP: the file is damaged")))
+}
+
+fn webp_riff(bytes: &[u8]) -> &[u8] {
+    let Some(header) = bytes.first_chunk::<12>() else { return &[] };
+    if &header[..4] != b"RIFF" || &header[8..] != b"WEBP" {
+        return &[];
+    }
+    let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    &bytes[..bytes.len().min(size.saturating_add(8))]
+}
+
+fn webp_chunks(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8; 4], Option<&[u8]>)> {
+    std::iter::from_fn(move || {
+        let (head, body) = bytes.split_first_chunk::<8>()?;
+        let [tag, size]: &[[u8; 4]; 2] = head.as_chunks::<4>().0.try_into().unwrap();
+        let size = u32::from_le_bytes(*size) as usize;
+        let Some((chunk, rest)) = size.checked_add(size % 2).and_then(|padded| body.split_at_checked(padded)) else {
+            bytes = &[];
+            return Some((tag, None));
+        };
+        bytes = rest;
+        Some((tag, Some(&chunk[..size])))
+    })
 }
 
 pub(crate) fn webp_layout(bytes: &[u8]) -> Result<Option<(u32, u32, usize)>> {
-    if bytes.len() < 30 || &bytes[..4] != b"RIFF" || &bytes[8..16] != b"WEBPVP8X" {
-        return Ok(None);
-    }
-    let size_at = |i: usize| u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
-    let u24 = |i: usize| u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], 0]);
-    let vp8x = size_at(12);
-    if vp8x < 10 {
-        return Ok(None);
-    }
-    let end = bytes.len().min(8 + size_at(0));
-    let mut at = 20 + vp8x + vp8x % 2;
-    if at > end {
-        return Ok(None);
-    }
-    let (cw, ch) = (u24(24) + 1, u24(27) + 1);
+    let bytes = webp_riff(bytes);
+    let mut chunks = webp_chunks(bytes.get(12..).unwrap_or_default());
+    let Some((b"VP8X", Some(extended))) = chunks.next() else { return Ok(None) };
+    let Some((cw, ch)) = webp_extended_size(bytes).filter(|_| extended.len() >= 10) else { return Ok(None) };
     let mut frames = 0;
-    while at + 8 <= end {
-        let (body, size) = (at + 8, size_at(at));
-        let next = body + size + size % 2;
-        if next > bytes.len() {
-            if matches!(&bytes[at..at + 4], b"ANIM" | b"ANMF" | b"VP8 " | b"VP8L") {
+    for (tag, chunk) in chunks {
+        let Some(chunk) = chunk else {
+            if matches!(tag, b"ANIM" | b"ANMF" | b"VP8 " | b"VP8L") {
                 bail!("WebP: the file is damaged");
             }
             break;
-        }
-        match &bytes[at..at + 4] {
+        };
+        match tag {
             b"VP8 " | b"VP8L" => {
-                let (w, h) = webp_picture_size(&bytes[body..body + size], &bytes[at..at + 4] == b"VP8 ").ok_or_else(|| anyhow!("WebP: the picture header is damaged"))?;
+                let (w, h) = webp_picture_size(chunk, tag == b"VP8 ").ok_or_else(|| anyhow!("WebP: the picture header is damaged"))?;
                 if (w, h) != (cw, ch) {
                     bail!("WebP: a picture is {w} x {h} but the canvas is {cw} x {ch}");
                 }
             }
             b"ANMF" => {
                 frames += 1;
-                if size >= 16 {
-                    let (fx, fy) = (2 * u24(body), 2 * u24(body + 3));
-                    let (fw, fh) = (u24(body + 6) + 1, u24(body + 9) + 1);
-                    if fx + fw > cw || fy + fh > ch {
-                        bail!("WebP: frame {frames} lies outside the canvas");
+                let Some((head, sub)) = chunk.split_first_chunk::<16>() else { bail!("WebP: frame {frames} is damaged") };
+                let (fx, fy, fw, fh) = (2 * le24(head, 0), 2 * le24(head, 3), le24(head, 6) + 1, le24(head, 9) + 1);
+                if fx + fw > cw || fy + fh > ch {
+                    bail!("WebP: frame {frames} lies outside the canvas");
+                }
+                let mut picture = None;
+                for (tag, part) in webp_chunks(sub) {
+                    let part = part.ok_or_else(|| anyhow!("WebP: frame {frames} is damaged"))?;
+                    if matches!(tag, b"VP8 " | b"VP8L") {
+                        picture = webp_picture_size(part, tag == b"VP8 ");
+                        break;
                     }
-                    let (mut sub, sub_end) = (body + 16, body + size);
-                    let mut picture = None;
-                    while sub + 8 <= sub_end {
-                        let n = size_at(sub);
-                        let next = sub + 8 + n + n % 2;
-                        if next > sub_end {
-                            bail!("WebP: frame {frames} is damaged");
-                        }
-                        match &bytes[sub..sub + 4] {
-                            b"ALPH" => {}
-                            b"VP8 " | b"VP8L" => {
-                                picture = webp_picture_size(&bytes[sub + 8..sub + 8 + n], &bytes[sub..sub + 4] == b"VP8 ");
-                                break;
-                            }
-                            _ => {}
-                        }
-                        sub = next;
-                    }
-                    let Some((pw, ph)) = picture else { bail!("WebP: frame {frames} has no picture") };
-                    if (pw, ph) != (fw, fh) {
-                        bail!("WebP: frame {frames} is {fw} x {fh} but its picture is {pw} x {ph}");
-                    }
+                }
+                let Some((pw, ph)) = picture else { bail!("WebP: frame {frames} has no picture") };
+                if (pw, ph) != (fw, fh) {
+                    bail!("WebP: frame {frames} is {fw} x {fh} but its picture is {pw} x {ph}");
                 }
             }
             _ => {}
         }
-        at = next;
     }
     Ok(Some((cw, ch, frames)))
 }
 
-fn webp_picture_size(bits: &[u8], lossy: bool) -> Option<(u32, u32)> {
+pub(crate) fn webp_picture_size(bits: &[u8], lossy: bool) -> Option<(u32, u32)> {
     if lossy {
         let b = bits.get(..10)?;
         let side = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as u32 & 0x3FFF;
@@ -544,9 +485,10 @@ fn webp_frames(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
         LoopCount::Times(n) => n.get() as u32,
     };
     let (cw, ch) = (w as usize, h as usize);
-    let mut canvas = crate::convert::pixel_buffer(cw * ch * 4, 0u8)?;
+    let mut canvas = pixel_buffer(cw * ch * 4, 0u8)?;
     let mut held = Held::new(sink, w, h, plays);
     let mut clear: Option<[usize; 4]> = None;
+    let mut still = Vec::new();
     for f in demux.frames() {
         if let Some([x0, y0, x1, y1]) = clear.take() {
             for y in y0..y1 {
@@ -559,7 +501,8 @@ fn webp_frames(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
         if webp_picture_size(f.bitstream, f.is_lossy).is_some_and(|s| s != (f.width, f.height)) {
             bail!("WebP: a frame differs from its header");
         }
-        let (px, fw, fh) = zenwebp::oneshot::decode_rgba(&still_webp(&f)).map_err(|e| anyhow!("WebP: {e}"))?;
+        write_still_webp(&mut still, &f)?;
+        let (px, fw, fh) = zenwebp::oneshot::decode_rgba(&still).map_err(|e| anyhow!("WebP: {e}"))?;
         if (fw, fh) != (f.width, f.height) || px.len() != fw as usize * fh as usize * 4 {
             bail!("WebP: a frame differs from its header");
         }
@@ -573,7 +516,7 @@ fn webp_frames(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
                 BlendMethod::AlphaBlend => dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0).for_each(|(d, s)| blend_over(d, s)),
             }
         }
-        let mut copy = crate::convert::pixel_capacity(canvas.len())?;
+        let mut copy = pixel_capacity(canvas.len())?;
         copy.extend_from_slice(&canvas);
         held.push(copy, shown_ms(f.duration_ms))?;
         if f.dispose == DisposeMethod::Background {
@@ -586,32 +529,32 @@ fn webp_frames(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
     Ok(held.animated())
 }
 
-fn still_webp(f: &zenwebp::mux::DemuxFrame) -> Vec<u8> {
-    let chunk = |out: &mut Vec<u8>, tag: &[u8], data: &[u8]| {
+fn write_still_webp(out: &mut Vec<u8>, f: &zenwebp::mux::DemuxFrame) -> Result<()> {
+    let padded = |n: usize| n + n % 2;
+    let chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
         out.extend_from_slice(tag);
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(data);
-        if data.len() % 2 == 1 {
-            out.push(0);
-        }
+        out.resize(out.len() + data.len() % 2, 0);
     };
-    let mut body = b"WEBP".to_vec();
+    let alpha_bytes = f.alpha_data.map_or(0, |alpha| 26 + padded(alpha.len()));
+    out.clear();
+    out.try_reserve(20 + alpha_bytes + padded(f.bitstream.len()))?;
+    out.extend_from_slice(b"RIFF\0\0\0\0WEBP");
     if let Some(alpha) = f.alpha_data {
-        let mut x = vec![0x10, 0, 0, 0];
-        x.extend_from_slice(&(f.width - 1).to_le_bytes()[..3]);
-        x.extend_from_slice(&(f.height - 1).to_le_bytes()[..3]);
-        chunk(&mut body, b"VP8X", &x);
-        chunk(&mut body, b"ALPH", alpha);
+        let [w0, w1, w2] = u24(f.width - 1);
+        let [h0, h1, h2] = u24(f.height - 1);
+        chunk(out, b"VP8X", &[0x10, 0, 0, 0, w0, w1, w2, h0, h1, h2]);
+        chunk(out, b"ALPH", alpha);
     }
-    let at = body.len() + 8;
-    chunk(&mut body, if f.is_lossy { b"VP8 " } else { b"VP8L" }, f.bitstream);
+    let data_start = out.len() + 8;
+    chunk(out, if f.is_lossy { b"VP8 " } else { b"VP8L" }, f.bitstream);
     if !f.is_lossy && f.bitstream.len() >= 5 {
-        body[at + 4] |= 0x10;
+        out[data_start + 4] |= 0x10;
     }
-    let mut out = b"RIFF".to_vec();
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
+    let size = (out.len() - 8) as u32;
+    out[4..8].copy_from_slice(&size.to_le_bytes());
+    Ok(())
 }
 
 fn blend_over(d: &mut [u8], s: &[u8]) {
@@ -632,7 +575,7 @@ fn blend_over(d: &mut [u8], s: &[u8]) {
 }
 
 fn avif_in_process(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
-    let config = zenavif::DecoderConfig::new().threads(1).frame_size_limit(crate::convert::MAX_DECODE_PIXELS.min(u32::MAX as u64) as u32);
+    let config = zenavif::DecoderConfig::new().threads(1).frame_size_limit(convert::MAX_DECODE_PIXELS.min(u32::MAX as u64) as u32);
     let Ok(mut dec) = zenavif::AnimationDecoder::new(bytes, &config) else {
         return Ok(false);
     };
@@ -640,42 +583,27 @@ fn avif_in_process(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
     if n < 2 {
         return Ok(false);
     }
-    let stated = avif_canvas(&mut std::io::Cursor::new(bytes));
-    avif_frames(n, stated, sink, || {
-        Ok(match dec.next_frame(&zenavif::Unstoppable) {
-            Ok(Some(f)) => {
-                let (px, w, h) = crate::convert::pixels_to_rgba8(&f.pixels)?;
-                Ok(Some((px, w, h, f.duration_ms)))
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(e.to_string()),
-        })
-    })
-}
-
-type AvifFrame = std::result::Result<Option<(Vec<u8>, u32, u32, u32)>, String>;
-
-fn avif_frames(n: usize, stated: Option<(u32, u32)>, sink: &mut dyn Sink, mut next: impl FnMut() -> Result<AvifFrame>) -> Result<bool> {
-    let Ok(Some((px, w, h, ms))) = next()? else {
+    let stated = avif_canvas(&mut Cursor::new(bytes));
+    let Ok(Some(first)) = dec.next_frame(&zenavif::Unstoppable) else {
         return Ok(false);
     };
+    let (px, w, h) = convert::pixels_to_rgba8(&first.pixels)?;
     match stated {
         None => bail!("AVIF: the file states no picture size"),
-        Some((sw, sh)) if w as u64 * h as u64 > sw as u64 * sh as u64 => {
-            bail!("AVIF: the frames are {w} x {h} but the file states {sw} x {sh}")
-        }
+        Some((sw, sh)) if w as u64 * h as u64 > sw as u64 * sh as u64 => bail!("AVIF: the frames are {w} x {h} but the file states {sw} x {sh}"),
         Some(_) => {}
     }
     check(w, h, n)?;
     let mut held = Held::new(sink, w, h, 0);
-    held.push(px, shown_ms(ms))?;
+    held.push(px, shown_ms(first.duration_ms))?;
     loop {
-        match next()? {
-            Ok(Some((px, fw, fh, ms))) => {
+        match dec.next_frame(&zenavif::Unstoppable) {
+            Ok(Some(f)) => {
+                let (px, fw, fh) = convert::pixels_to_rgba8(&f.pixels)?;
                 if (fw, fh) != (w, h) {
                     bail!("AVIF: the frames differ in size");
                 }
-                held.push(px, shown_ms(ms))?;
+                held.push(px, shown_ms(f.duration_ms))?;
             }
             Ok(None) => break,
             Err(_) if !held.animated() => return Ok(false),
@@ -688,53 +616,36 @@ fn avif_frames(n: usize, stated: Option<(u32, u32)>, sink: &mut dyn Sink, mut ne
 #[derive(Debug)]
 pub struct Stopped;
 
-impl std::fmt::Display for Stopped {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("the conversion was cancelled")
     }
 }
 
-impl std::error::Error for Stopped {}
+impl Error for Stopped {}
 
 pub type Stop<'a> = dyn Fn() -> bool + Sync + 'a;
 
 pub fn convert<W: Write + Seek>(path: &Path, p: &Params, out: W, stop: &Stop) -> Result<Option<(u32, u32)>> {
-    let mut writer = Writer::new(p, out, stop)?;
-    let animated = match p.resize {
-        Some((mode, filter)) => decode(path, &mut Resized { sink: &mut writer, mode, filter, from: (0, 0) }, stop)?,
-        None => decode(path, &mut writer, stop)?,
-    };
-    if !animated {
-        return Ok(None);
+    if !matches!(p.kind, Kind::Gif | Kind::Webp) {
+        bail!("only GIF and WebP can hold an animation");
     }
-    writer.finish().map(Some)
-}
-
-struct Resized<'s> {
-    sink: &'s mut dyn Sink,
-    mode: ResizeMode,
-    filter: ResizeFilter,
-    from: (u32, u32),
-}
-
-impl Sink for Resized<'_> {
-    fn start(&mut self, w: u32, h: u32, plays: u32) -> Result<()> {
-        self.from = (w, h);
-        let (nw, nh) = crate::convert::resized_size(w, h, self.mode);
-        crate::convert::check_resized(nw, nh)?;
-        self.sink.start(nw, nh, plays)
-    }
-
-    fn frame(&mut self, rgba: Vec<u8>, ms: u32) -> Result<()> {
-        let (px, _, _) = crate::convert::resize(rgba, self.from.0, self.from.1, self.mode, self.filter)?;
-        self.sink.frame(px, ms)
-    }
+    let mut writer = Writer { p, out: Some(out), enc: None, source: (0, 0), size: 0, stop };
+    decode(path, &mut writer, stop)?.then(|| match writer.enc {
+        Some(Encoding::Gif(g)) => g.finish(),
+        Some(Encoding::Webp(mut w)) => {
+            w.out.left += 4;
+            w.finish()
+        }
+        None => bail!("the animation has no frames"),
+    }).transpose()
 }
 
 struct Writer<'p, W: Write + Seek> {
     p: &'p Params,
     out: Option<W>,
     enc: Option<Encoding<'p, W>>,
+    source: (u32, u32),
     size: usize,
     stop: &'p Stop<'p>,
 }
@@ -744,36 +655,44 @@ enum Encoding<'p, W: Write + Seek> {
     Webp(WebpWriter<Capped<W>>),
 }
 
-impl<'p, W: Write + Seek> Writer<'p, W> {
-    fn new(p: &'p Params, out: W, stop: &'p Stop<'p>) -> Result<Self> {
-        if !matches!(p.kind, Kind::Gif | Kind::Webp) {
-            bail!("only GIF and WebP can hold an animation");
-        }
-        Ok(Self { p, out: Some(out), enc: None, size: 0, stop })
-    }
-
-    fn finish(self) -> Result<(u32, u32)> {
-        match self.enc {
-            Some(Encoding::Gif(g)) => g.finish(),
-            Some(Encoding::Webp(w)) => w.finish_capped(),
-            None => bail!("the animation has no frames"),
-        }
-    }
-}
-
 impl<W: Write + Seek> Sink for Writer<'_, W> {
     fn start(&mut self, w: u32, h: u32, plays: u32) -> Result<()> {
+        self.source = (w, h);
+        let (w, h) = if let Some((mode, _)) = self.p.resize {
+            let (nw, nh) = convert::resized_size(w, h, mode);
+            convert::check_resized(nw, nh)?;
+            (nw, nh)
+        } else {
+            (w, h)
+        };
         check(w, h, 0)?;
-        let out = Capped { inner: self.out.take().context("the animation started twice")?, left: MAX_OUTPUT };
+        let mut out = Capped { inner: self.out.take().context("the animation started twice")?, left: MAX_OUTPUT };
         self.size = w as usize * h as usize * 4;
         self.enc = Some(match self.p.kind {
-            Kind::Gif => Encoding::Gif(GifWriter::new(self.p, out, w, h, plays)?),
-            _ => Encoding::Webp(WebpWriter::new(self.p, out, w, h, plays)?),
+            Kind::Gif => Encoding::Gif(GifWriter { p: self.p, enc: gif_encoder(out, w, h, plays)?, w: w as usize, h: h as usize, t: 0, waiting: None, ready: None, canvas: Vec::new(), plays, first_clear: None }),
+            _ => {
+                if !self.p.lossless && (w > 16383 || h > 16383) {
+                    bail!("lossy WebP can't be larger than 16383 px (lossless can be 16384)");
+                }
+                if w > 16384 || h > 16384 {
+                    bail!("WebP can't be larger than 16384 px");
+                }
+                let method = self.p.effort.min(6);
+                let cfg = if self.p.lossless {
+                    zenwebp::EncoderConfig::Lossless(zenwebp::LosslessConfig::new().with_quality(100.0).with_method(method))
+                } else {
+                    zenwebp::EncoderConfig::Lossy(zenwebp::LossyConfig::new().with_quality(self.p.quality as f32).with_method(method))
+                };
+                let head = webp_anim_head(w, h, plays);
+                out.write_all(&head)?;
+                Encoding::Webp(WebpWriter { out, cfg, w: w as usize, h: h as usize, prev: Vec::new(), len: head.len() as u64 })
+            }
         });
         Ok(())
     }
 
     fn frame(&mut self, rgba: Vec<u8>, ms: u32) -> Result<()> {
+        let rgba = if let Some((mode, filter)) = self.p.resize { convert::resize(rgba, self.source.0, self.source.1, mode, filter)?.0 } else { rgba };
         if (self.stop)() {
             return Err(Stopped.into());
         }
@@ -794,22 +713,22 @@ struct Capped<W> {
 }
 
 impl<W: Write> Write for Capped<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if buf.len() as u64 > self.left {
-            return Err(std::io::Error::other(format!("the result would be larger than {} GB", MAX_OUTPUT >> 30)));
+            return Err(io::Error::other(format!("the result would be larger than {} GB", MAX_OUTPUT >> 30)));
         }
         let n = self.inner.write(buf)?;
         self.left -= n as u64;
         Ok(n)
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
     }
 }
 
 impl<W: Seek> Seek for Capped<W> {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.inner.seek(pos)
     }
 }
@@ -844,46 +763,32 @@ pub fn still_gif(p: &Params, w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     enc.into_inner().map_err(gif_err)
 }
 
-fn gif_quality(p: &Params) -> u8 {
-    match p.gif_speed {
-        0..=3 => 2,
-        4..=15 => 1,
-        _ => 0,
-    }
-}
-
 fn gif_picture(p: &Params, pic: &[u8], w: usize, rect: [usize; 4], under: Option<&[u8]>, clears: bool) -> Result<gif::Frame<'static>> {
     let [x0, y0, x1, y1] = rect;
     let (rw, rh) = (x1 - x0, y1 - y0);
     let sub = if under.is_none() && rw == w && rw * rh * 4 == pic.len() {
-        std::borrow::Cow::Borrowed(pic)
+        Cow::Borrowed(pic)
     } else {
-        let mut sub = crate::convert::pixel_capacity(rw * rh * 4)?;
-        for y in y0..y1 {
-            let row = &pic[(y * w + x0) * 4..(y * w + x1) * 4];
-            match under {
-                Some(u) => {
-                    let old = &u[(y * w + x0) * 4..(y * w + x1) * 4];
-                    for (c, o) in row.as_chunks::<4>().0.iter().zip(old.as_chunks::<4>().0) {
-                        sub.extend_from_slice(if c == o { &[0, 0, 0, 0] } else { c });
-                    }
+        let mut sub = pixel_capacity(rw * rh * 4)?;
+        if let Some(u) = under {
+            for y in y0..y1 {
+                let row = &pic[(y * w + x0) * 4..(y * w + x1) * 4];
+                let old = &u[(y * w + x0) * 4..(y * w + x1) * 4];
+                for (c, o) in row.as_chunks::<4>().0.iter().zip(old.as_chunks::<4>().0) {
+                    sub.extend_from_slice(if c == o { &[0, 0, 0, 0] } else { c });
                 }
-                None => sub.extend_from_slice(row),
             }
+        } else {
+            crate::recfmt::copy_subrect(pic, w, rect, &mut sub);
         }
-        std::borrow::Cow::Owned(sub)
+        Cow::Owned(sub)
     };
-    let q = crate::recfmt::quantize_with(&sub, rw, rh, gif_quality(p), true, clears);
-    let (mut palette, mut transparent) = (q.palette, q.transparent);
-    if clears && transparent.is_none() && palette.len() < 256 * 3 {
-        transparent = Some((palette.len() / 3) as u8);
-        palette.extend_from_slice(&[0, 0, 0]);
+    let mut q = crate::recfmt::quantize_with(&sub, rw, rh, (p.gif_speed <= 3) as u8 + (p.gif_speed <= 15) as u8, true, clears);
+    if clears && q.transparent.is_none() && q.palette.len() < 256 * 3 {
+        q.transparent = Some((q.palette.len() / 3) as u8);
+        q.palette.extend_from_slice(&[0, 0, 0]);
     }
-    Ok(gif::Frame { left: x0 as u16, top: y0 as u16, width: rw as u16, height: rh as u16, palette: Some(palette), transparent, buffer: std::borrow::Cow::Owned(q.indices), ..gif::Frame::default() })
-}
-
-fn cs(ms: u64) -> u64 {
-    (ms + 5) / 10
+    Ok(q.into_frame(rect))
 }
 
 struct GifWriter<'p, W: Write> {
@@ -900,11 +805,6 @@ struct GifWriter<'p, W: Write> {
 }
 
 impl<'p, W: Write> GifWriter<'p, W> {
-    fn new(p: &'p Params, out: W, w: u32, h: u32, plays: u32) -> Result<Self> {
-        let enc = gif_encoder(out, w, h, plays)?;
-        Ok(Self { p, enc, w: w as usize, h: h as usize, t: 0, waiting: None, ready: None, canvas: Vec::new(), plays, first_clear: None })
-    }
-
     fn frame(&mut self, mut pic: Vec<u8>, ms: u32) -> Result<()> {
         for c in pic.as_chunks_mut::<4>().0 {
             if c[3] >= 128 {
@@ -913,7 +813,7 @@ impl<'p, W: Write> GifWriter<'p, W> {
                 c.fill(0);
             }
         }
-        let start = cs(self.t);
+        let start = (self.t + 5) / 10;
         self.t += ms as u64;
         self.waiting = match self.waiting.take() {
             None => Some((pic, start)),
@@ -940,7 +840,7 @@ impl<'p, W: Write> GifWriter<'p, W> {
         use gif::DisposalMethod;
         let (w, h) = (self.w, self.h);
         if self.canvas.is_empty() && self.plays != 1 {
-            let mut clear = crate::convert::pixel_buffer((w * h).div_ceil(64), 0u64)?;
+            let mut clear = pixel_buffer((w * h).div_ceil(64), 0u64)?;
             for (i, c) in pic.as_chunks::<4>().0.iter().enumerate() {
                 if c[3] == 0 {
                     clear[i / 64] |= 1 << (i % 64);
@@ -949,14 +849,11 @@ impl<'p, W: Write> GifWriter<'p, W> {
             self.first_clear = clear.iter().any(|&b| b != 0).then_some(clear);
         }
         let changed = if self.canvas.is_empty() { Some([0, 0, w, h]) } else { changed_rect(&self.canvas, &pic, w, h) };
-        let rect = match (changed, gone) {
-            (Some(a), Some(b)) => Some([a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]),
-            (a, b) => a.or(b),
-        };
+        let rect = changed.into_iter().chain(gone).reduce(merge_bounds);
         let under = (!self.canvas.is_empty()).then_some(&self.canvas[..]);
         let mut frame = match rect {
             Some(r) => gif_picture(self.p, &pic, w, r, under, gone.is_some())?,
-            None => gif::Frame { width: 1, height: 1, palette: Some(vec![0, 0, 0]), transparent: Some(0), buffer: std::borrow::Cow::Owned(vec![0]), ..gif::Frame::default() },
+            None => gif::Frame { width: 1, height: 1, palette: Some(vec![0, 0, 0]), transparent: Some(0), buffer: Cow::Owned(vec![0]), ..gif::Frame::default() },
         };
         frame.dispose = if gone.is_some() { DisposalMethod::Background } else { DisposalMethod::Keep };
         frame.delay = delay.clamp(2, u16::MAX as u64) as u16;
@@ -972,7 +869,7 @@ impl<'p, W: Write> GifWriter<'p, W> {
 
     fn finish(mut self) -> Result<(u32, u32)> {
         if let Some((prev, at)) = self.waiting.take() {
-            let end = cs(self.t);
+            let end = (self.t + 5) / 10;
             self.put(prev, end.saturating_sub(at))?;
         }
         if let Some((last, d)) = self.ready.take() {
@@ -984,37 +881,32 @@ impl<'p, W: Write> GifWriter<'p, W> {
     }
 }
 
+fn merge_bounds(a: [usize; 4], b: [usize; 4]) -> [usize; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
 fn changed_rect(prev: &[u8], cur: &[u8], w: usize, h: usize) -> Option<[usize; 4]> {
-    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
-    let differs = |(p, q): (&[u8; 4], &[u8; 4])| p != q;
-    for y in 0..h {
-        let (a, b) = (&prev[y * w * 4..(y + 1) * w * 4], &cur[y * w * 4..(y + 1) * w * 4]);
+    let differs = |(a, b): (&[u8; 4], &[u8; 4])| a != b;
+    (0..h).filter_map(|y| {
+        let row = y * w * 4..(y + 1) * w * 4;
+        let (a, b) = (&prev[row.clone()], &cur[row]);
         if a == b {
-            continue;
+            return None;
         }
-        let first = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).position(differs).unwrap_or(0);
-        let last = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).rposition(differs).unwrap_or(w - 1);
-        x0 = x0.min(first);
-        x1 = x1.max(last + 1);
-        y0 = y0.min(y);
-        y1 = y + 1;
-    }
-    (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+        let mut pairs = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+        let first = pairs.clone().position(differs)?;
+        let last = pairs.rposition(differs).unwrap_or(first);
+        Some([first, y, last + 1, y + 1])
+    }).reduce(merge_bounds)
 }
 
 fn turned_clear(pic: &[u8], w: usize, clear: impl Fn(usize) -> bool) -> Option<[usize; 4]> {
-    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
-    for (y, row) in pic.chunks_exact(w * 4).enumerate() {
+    pic.chunks_exact(w * 4).enumerate().filter_map(|(y, row)| {
         let gone = |x: &usize| row[x * 4 + 3] != 0 && clear(y * w + x);
-        if let Some(first) = (0..w).find(gone) {
-            let last = (first..w).rfind(gone).unwrap_or(first);
-            x0 = x0.min(first);
-            x1 = x1.max(last + 1);
-            y0 = y0.min(y);
-            y1 = y + 1;
-        }
-    }
-    (x1 > x0).then_some([x0, y0, x1, y1])
+        let first = (0..w).find(gone)?;
+        let last = (first..w).rfind(gone).unwrap_or(first);
+        Some([first, y, last + 1, y + 1])
+    }).reduce(merge_bounds)
 }
 
 struct WebpWriter<W: Write + Seek> {
@@ -1027,48 +919,26 @@ struct WebpWriter<W: Write + Seek> {
 }
 
 impl<W: Write + Seek> WebpWriter<W> {
-    fn new(p: &Params, mut out: W, w: u32, h: u32, plays: u32) -> Result<Self> {
-        use zenwebp::{EncoderConfig, LosslessConfig, LossyConfig};
-        if !p.lossless && (w > 16383 || h > 16383) {
-            bail!("lossy WebP can't be larger than 16383 px (lossless can be 16384)");
-        }
-        if w > 16384 || h > 16384 {
-            bail!("WebP can't be larger than 16384 px");
-        }
-        let method = p.effort.min(6);
-        let cfg = if p.lossless {
-            EncoderConfig::Lossless(LosslessConfig::new().with_quality(100.0).with_method(method))
-        } else {
-            EncoderConfig::Lossy(LossyConfig::new().with_quality(p.quality as f32).with_method(method))
-        };
-        let head = webp_anim_head(w, h, plays);
-        out.write_all(&head)?;
-        Ok(Self { out, cfg, w: w as usize, h: h as usize, prev: Vec::new(), len: head.len() as u64 })
-    }
-
     fn frame(&mut self, rgba: Vec<u8>, ms: u32) -> Result<()> {
         let (w, h) = (self.w, self.h);
         let [x0, y0, x1, y1] = if self.prev.is_empty() {
             [0, 0, w, h]
         } else {
             match changed_rect(&self.prev, &rgba, w, h) {
-                Some([x0, y0, x1, y1]) => [x0 & !1, y0 & !1, ((x1 + 1) & !1).min(w), ((y1 + 1) & !1).min(h)],
+                Some(bounds) => align_webp_bounds(bounds, (w, h)),
                 None => [0, 0, 1, 1],
             }
         };
         let (fw, fh) = (x1 - x0, y1 - y0);
-        let still = {
-            let sub = if (fw, fh) == (w, h) {
-                std::borrow::Cow::Borrowed(&rgba[..])
-            } else {
-                let mut s = crate::convert::pixel_capacity(fw * fh * 4)?;
-                for y in y0..y1 {
-                    s.extend_from_slice(&rgba[(y * w + x0) * 4..(y * w + x1) * 4]);
-                }
-                std::borrow::Cow::Owned(s)
-            };
-            zenwebp::EncodeRequest::new(&self.cfg, &sub, zenwebp::PixelLayout::Rgba8, fw as u32, fh as u32).encode().map_err(|e| anyhow!("WebP: {e}"))?
+        let sub = if (fw, fh) == (w, h) {
+            Cow::Borrowed(&rgba[..])
+        } else {
+            let mut s = pixel_capacity(fw * fh * 4)?;
+            crate::recfmt::copy_subrect(&rgba, w, [x0, y0, x1, y1], &mut s);
+            Cow::Owned(s)
         };
+        let (pixels, layout) = convert::webp_pixels(&sub)?;
+        let still = zenwebp::EncodeRequest::new(&self.cfg, &pixels, layout, fw as u32, fh as u32).encode().map_err(|e| anyhow!("WebP: {e}"))?;
         let chunks = webp_still_chunks(&still);
         let head = webp_frame_head([x0, y0, fw, fh].map(|v| v as u32), ms, chunks.len())?;
         self.out.write_all(&head)?;
@@ -1088,11 +958,8 @@ impl<W: Write + Seek> WebpWriter<W> {
     }
 }
 
-impl<W: Write + Seek> WebpWriter<Capped<W>> {
-    fn finish_capped(mut self) -> Result<(u32, u32)> {
-        self.out.left += 4;
-        self.finish()
-    }
+pub(crate) fn align_webp_bounds([x0, y0, x1, y1]: [usize; 4], (w, h): (usize, usize)) -> [usize; 4] {
+    [x0 & !1, y0 & !1, ((x1 + 1) & !1).min(w), ((y1 + 1) & !1).min(h)]
 }
 
 pub(crate) fn webp_anim_head(w: u32, h: u32, plays: u32) -> Vec<u8> {

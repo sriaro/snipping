@@ -25,6 +25,7 @@ mod msgbox;
 mod par;
 mod picker;
 mod pin;
+mod privacy;
 mod readers;
 mod recbar;
 mod recfmt;
@@ -40,7 +41,7 @@ mod theme;
 mod toolbar;
 mod window_identity;
 
-use annot::{Annot, Ctx, Layer, PALETTE, Style, Tool};
+use annot::{Annot, Ctx, Layer, PALETTE, Region, Style, Tool};
 use anyhow::Result;
 use config::{Action, Config};
 use cosmic_text::FontSystem;
@@ -48,29 +49,36 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey:
 use pin::{PendingPin, Pin, PinCmd};
 use settings::{EASE_OUT, Ease, HOVER_MS, SettingsWindow, Tween};
 use shaped::Shaper;
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::{Arc, Mutex, Weak},
-    thread::JoinHandle,
-    time::{Duration, Instant},
-};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString, c_void};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::*};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use text::Text;
 use tiny_skia::Pixmap;
 use toolbar::{Item, Toolbar, UiState};
-use tray_icon::{Icon, MouseButton as TrayButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent, menu::MenuId};
+use tray_icon::menu::MenuId;
+use tray_icon::{Icon, MouseButton as TrayButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use unicode_segmentation::UnicodeSegmentation;
-use winit::{
-    application::ApplicationHandler,
-    dpi::{PhysicalPosition, PhysicalSize},
-    event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop, EventLoopProxy},
-    keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
-    platform::windows::{EventLoopBuilderExtWindows, WindowAttributesExtWindows},
-    window::{CursorIcon, Window, WindowId, WindowLevel},
-};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::{ErrorReporting::*, LibraryLoader::*, Threading::*};
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{PCWSTR, w};
+use winit::application::ApplicationHandler;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::*;
+use winit::event_loop::*;
+use winit::keyboard::*;
+use winit::platform::windows::{EventLoopBuilderExtWindows, WindowAttributesExtWindows};
+use winit::window::*;
 
 const GPU_WARM: Duration = Duration::from_secs(45);
 
@@ -108,7 +116,7 @@ enum UserEvent {
     ShotWritten,
     RecBar(recbar::Ev),
     PickColor(usize, usize, Option<[u8; 3]>, bool),
-    SaveChosen(u64, Result<Option<PathBuf>, String>),
+    SaveChosen(u64, Result<Option<(PathBuf, bool)>, String>),
     SaveReady(u64),
     PinFile(WindowId, Result<Option<(Vec<u8>, u32, u32)>, String>),
     PastePin(Option<(Vec<u8>, u32, u32)>, (i32, i32)),
@@ -130,19 +138,11 @@ struct PendingSave {
     px: Vec<u8>,
 }
 
-struct SaveDone(EventLoopProxy<UserEvent>);
+struct DropEvent(EventLoopProxy<UserEvent>, fn() -> UserEvent);
 
-impl Drop for SaveDone {
+impl Drop for DropEvent {
     fn drop(&mut self) {
-        let _ = self.0.send_event(UserEvent::RecordSaved);
-    }
-}
-
-struct ShotDone(EventLoopProxy<UserEvent>);
-
-impl Drop for ShotDone {
-    fn drop(&mut self) {
-        let _ = self.0.send_event(UserEvent::ShotWritten);
+        let _ = self.0.send_event((self.1)());
     }
 }
 
@@ -167,20 +167,6 @@ struct ItemFx {
     hover: Tween,
     press: Tween,
     press_ms: f32,
-}
-
-impl ItemFx {
-    fn new() -> Self {
-        Self { hover: Tween::at(0.0), press: Tween::at(0.0), press_ms: PRESS_IN_MS }
-    }
-
-    fn levels(&self, now: Instant) -> [f32; 2] {
-        [self.hover.value(now, HOVER_MS, EASE_OUT).clamp(0.0, 1.0), self.press.value(now, self.press_ms, EASE_OUT).clamp(0.0, 1.0)]
-    }
-
-    fn moving(&self, now: Instant) -> bool {
-        !self.hover.done(now, HOVER_MS) || !self.press.done(now, self.press_ms)
-    }
 }
 
 impl TbState {
@@ -208,25 +194,6 @@ impl TbState {
         self.pressed = i;
         self.held_in = i.is_some();
     }
-
-    fn follow_press(&mut self, now: Instant) -> bool {
-        let Some(p) = self.pressed else { return false };
-        let inside = self.hover == Some(p);
-        if inside == self.held_in {
-            return false;
-        }
-        self.held_in = inside;
-        if let Some(fx) = self.fx.get_mut(p) {
-            let (to, ms) = if inside { (1.0, PRESS_IN_MS) } else { (0.0, PRESS_OUT_MS) };
-            fx.press.retarget(to, now, ms, EASE_OUT);
-            fx.press_ms = ms;
-        }
-        true
-    }
-
-    fn animating(&self, now: Instant) -> bool {
-        self.fx.iter().any(|f| f.moving(now))
-    }
 }
 
 const PRESS_IN_MS: f32 = 90.0;
@@ -242,10 +209,6 @@ struct Glide {
 
 type GlideMarks = Option<([f32; 2], Vec<(u8, [f32; 4])>)>;
 
-fn lerp_rect(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
-}
-
 fn text_size(level: u32, scale: f32) -> f32 {
     (11.0 + 2.0 * level as f32) * scale
 }
@@ -259,26 +222,15 @@ impl Session {
 
     fn shown_rect(&self, g: u8, now: Instant) -> Option<[f32; 4]> {
         let to = self.active_rect(g)?;
-        Some(self.glides.iter().find(|x| x.group == g).map_or(to, |x| lerp_rect(x.from, to, x.tween.value(now, GLIDE_MS, EASE_GLIDE))))
+        Some(self.glides.iter().find(|x| x.group == g).map_or(to, |x| {
+            let t = x.tween.value(now, GLIDE_MS, EASE_GLIDE);
+            std::array::from_fn(|i| x.from[i] + (to[i] - x.from[i]) * t)
+        }))
     }
 
     fn pill_pos(&self) -> Option<[f32; 2]> {
         let t = self.tb.as_ref()?;
         Some([t.origin.0 + t.tb.pill[0], t.origin.1 + t.tb.pill[1]])
-    }
-
-    fn glide_frame(&mut self, now: Instant) -> Vec<(u8, [f32; 4])> {
-        let live: Vec<bool> = self.glides.iter().map(|x| !x.tween.done(now, GLIDE_MS) && self.active_rect(x.group).is_some()).collect();
-        let mut keep = live.into_iter();
-        self.glides.retain(|_| keep.next().unwrap_or(false));
-        let origin = self.tb.as_ref().map_or((0.0, 0.0), |t| t.origin);
-        self.glides
-            .iter()
-            .filter_map(|x| {
-                let r = self.shown_rect(x.group, now)?;
-                Some((x.group, [r[0] - origin.0, r[1] - origin.1, r[2], r[3]]))
-            })
-            .collect()
     }
 
     fn pick(&self, p: (f32, f32), text: Option<&Text>, shaper: Option<&RefCell<Shaper>>) -> (Option<usize>, bool) {
@@ -303,6 +255,14 @@ impl Session {
         Some([l.origin.0 as f32, l.origin.1 as f32, (l.origin.0 + l.w as i32) as f32, (l.origin.1 + l.h as i32) as f32])
     }
 
+    fn cursor_rgb(&self, cursor: (f32, f32)) -> ([u8; 3], (i32, i32)) {
+        let (fw, fh) = (self.frame.w as i32, self.frame.h as i32);
+        let (px, py) = ((cursor.0 as i32).clamp(0, fw - 1), (cursor.1 as i32).clamp(0, fh - 1));
+        let i = (py as usize * fw as usize + px as usize) * 4;
+        let b = self.frame.bgra();
+        ([b[i + 2], b[i + 1], b[i]], (px, py))
+    }
+
     fn apply_slider(&mut self, idx: usize, px: f32) {
         let (Some(t), Some(tool)) = (self.tb.as_ref(), self.tool) else {
             return;
@@ -321,6 +281,11 @@ impl Session {
             style.width = level;
             self.slider_t = Some(pos);
         }
+    }
+    fn hit_sel(&self, r: [f32; 4], cursor: (f32, f32), ctrl: bool, text: Option<&Text>, shaper: Option<&RefCell<Shaper>>) -> (Option<Grip>, Option<usize>, bool) {
+        let grip = hit_grip(r, cursor, 6.0 * self.scale, self.tool.is_none());
+        let (h, body) = if ctrl { (None, false) } else { self.pick(self.clamp_to_layer(cursor), text, shaper) };
+        (grip, h, body)
     }
 }
 
@@ -367,33 +332,7 @@ struct EditDrag {
 const HANDLE_REACH: f32 = 8.0;
 const PICK_REACH: f32 = 5.0;
 
-fn handle_icon(a: Option<&Annot>, h: usize) -> CursorIcon {
-    if matches!(a, Some(Annot::Arrow { .. })) {
-        return CursorIcon::Crosshair;
-    }
-    match h {
-        0 | 4 => CursorIcon::NwseResize,
-        2 | 6 => CursorIcon::NeswResize,
-        1 | 5 => CursorIcon::NsResize,
-        _ => CursorIcon::EwResize,
-    }
-}
-
-enum LayerOp {
-    SetLive(Option<Annot>),
-    Commit(Annot),
-    Undo,
-    Redo,
-    Erase((f32, f32), f32),
-    Refresh,
-    Deselect,
-    SelectAt((f32, f32), f32),
-    BeginEdit,
-    EndEdit(bool),
-    Delete,
-    Restyle(Tool, Style),
-}
-
+#[derive(Default)]
 struct CaptureWarmup {
     startup_pending: bool,
     first_capture_pending: bool,
@@ -402,18 +341,6 @@ struct CaptureWarmup {
 }
 
 impl CaptureWarmup {
-    fn new() -> Self {
-        Self { startup_pending: true, first_capture_pending: true, failures: 0, retry_at: None }
-    }
-
-    fn take_startup(&mut self) -> bool {
-        std::mem::take(&mut self.startup_pending)
-    }
-
-    fn started(&mut self) {
-        self.startup_pending = false;
-    }
-
     fn failed(&mut self, now: Instant) {
         if self.first_capture_pending && let Some(delay) = GPU_RETRY.get(self.failures) {
             self.failures += 1;
@@ -421,56 +348,9 @@ impl CaptureWarmup {
         }
     }
 
-    fn take_retry(&mut self, now: Instant) -> bool {
-        match self.retry_at {
-            Some(at) if now >= at => {
-                self.retry_at = None;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn retry_pending(&self) -> Option<Instant> {
-        self.retry_at
-    }
-
-    fn captured(&mut self) {
-        self.first_capture_pending = false;
-        self.retry_at = None;
-    }
-
     fn idle_deadline(&self, now: Instant) -> Instant {
         now + if self.first_capture_pending { GPU_HOLD } else { GPU_WARM }
     }
-}
-
-fn spawn_preparation<T: Send + 'static>(prepare: impl FnOnce() -> T + Send + 'static, ready: impl FnOnce() + Send + 'static) -> std::sync::mpsc::Receiver<T> {
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        if send.send(prepare()).is_ok() {
-            ready();
-        }
-    });
-    receive
-}
-
-fn take_preparation<T>(pending: &mut Option<std::sync::mpsc::Receiver<T>>, wait: bool) -> Option<Result<T, std::sync::mpsc::RecvError>> {
-    use std::sync::mpsc::{RecvError, TryRecvError};
-    let receive = pending.as_ref()?;
-    let result = if wait {
-        Some(receive.recv())
-    } else {
-        match receive.try_recv() {
-            Ok(value) => Some(Ok(value)),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(RecvError)),
-        }
-    };
-    if result.is_some() {
-        let _ = pending.take();
-    }
-    result
 }
 
 struct App {
@@ -527,13 +407,6 @@ fn rect_of(a: (f32, f32), b: (f32, f32), w: f32, h: f32) -> [f32; 4] {
 
 fn is_click(from: (f32, f32), to: (f32, f32)) -> bool {
     (to.0 - from.0).abs() < 4.0 && (to.1 - from.1).abs() < 4.0
-}
-
-fn drag_rect(from: (f32, f32), to: (f32, f32), press_hover: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
-    match press_hover {
-        Some(r) if is_click(from, to) => r,
-        _ => rect_of(from, to, w, h),
-    }
 }
 
 fn inside(r: [f32; 4], p: (f32, f32)) -> bool {
@@ -597,22 +470,6 @@ fn hit_grip(r: [f32; 4], p: (f32, f32), tol: f32, allow_move: bool) -> Option<Gr
     }
 }
 
-fn adjusted(adj: Adjust, cursor: (f32, f32), fw: f32, fh: f32) -> [f32; 4] {
-    let [x0, y0, x1, y1] = adj.start;
-    let (mut dx, mut dy) = ((cursor.0 - adj.press.0).round(), (cursor.1 - adj.press.1).round());
-    if adj.grip.is_move() {
-        dx = dx.clamp(-x0, fw - x1);
-        dy = dy.clamp(-y0, fh - y1);
-        return [x0 + dx, y0 + dy, x1 + dx, y1 + dy];
-    }
-    let g = adj.grip;
-    let nx0 = if g.l { (x0 + dx).clamp(0.0, x1 - MIN_SEL) } else { x0 };
-    let nx1 = if g.r { (x1 + dx).clamp(x0 + MIN_SEL, fw) } else { x1 };
-    let ny0 = if g.t { (y0 + dy).clamp(0.0, y1 - MIN_SEL) } else { y0 };
-    let ny1 = if g.b { (y1 + dy).clamp(y0 + MIN_SEL, fh) } else { y1 };
-    [nx0, ny0, nx1, ny1]
-}
-
 impl App {
     fn request_redraw(&self) {
         if let Some(w) = &self.window {
@@ -620,27 +477,19 @@ impl App {
         }
     }
 
+    fn pulse_save(&mut self) {
+        let until = Instant::now() + Duration::from_millis(300);
+        if self.save_redraw_until.is_none_or(|t| until > t) {
+            self.save_redraw_until = Some(until);
+        }
+        self.request_redraw();
+    }
+
     pub(crate) fn begin_capture(&mut self, copy_on_select: bool) {
         if self.session.is_some() {
             return;
         }
         self.start_capture(copy_on_select, false);
-    }
-
-    pub(crate) fn begin_nested_capture(&mut self) {
-        if self.session.is_none() {
-            return self.start_capture(false, false);
-        }
-        if picker::is_open() {
-            picker::close(false);
-        }
-        menu::dismiss();
-        self.cancel_text();
-        let copy = self.session.as_ref().is_some_and(|s| s.copy_on_select);
-        self.start_capture(copy, false);
-        if let Some(p) = self.pending_save.take() {
-            dialogs::close_dialog(p.dialog);
-        }
     }
 
     pub(crate) fn toggle_record(&mut self) {
@@ -701,13 +550,13 @@ impl App {
         match ev {
             Ev::Begin => {
                 if menu::finish_fade() {
-                    unsafe {
-                        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-                    }
-                }
+            unsafe {
+                let _ = DwmFlush();
+            }
+        }
                 let proxy = self.proxy.clone();
                 let id = self.rec_seq + 1;
-                match record::start(self.rec_area, self.config.rec, move |res| {
+                match record::start(self.rec_area, self.config.rec, self.config.privacy.clone(), move |res| {
                     let _ = proxy.send_event(UserEvent::RecordDone(id, res));
                 }) {
                     Ok(r) => {
@@ -723,9 +572,9 @@ impl App {
             }
             Ev::TooSmall(w, h) => {
                 if let Some(why) = mp4::too_small((w, h)) {
-                    static TOO_SMALL_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    static TOO_SMALL_UP: AtomicBool = AtomicBool::new(false);
                     if let Some(up) = OneNotice::take(&TOO_SMALL_UP) {
-                        let text = too_small_text(&why);
+                        let text = format!("This region is too small to record as MP4.\n\n{}", sentence(&why));
                         std::thread::spawn(move || {
                             convert::message_box(&text);
                             drop(up);
@@ -761,7 +610,7 @@ impl App {
     }
 
     fn warm_up_gpu(&mut self) {
-        self.capture_warmup.started();
+        self.capture_warmup.startup_pending = false;
         if self.gfx.is_some() || self.warm.is_some() || self.quitting {
             return;
         }
@@ -777,18 +626,29 @@ impl App {
             }
         };
         let proxy = self.proxy.clone();
-        self.warm = Some(spawn_preparation(
-            move || gfx::Gfx::finish(start),
-            move || {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            if send.send(gfx::Gfx::finish(start)).is_ok() {
                 let _ = proxy.send_event(UserEvent::GpuWarmed);
-            },
-        ));
+            }
+        });
+        self.warm = Some(receive);
     }
 
     fn adopt_warm_gpu(&mut self, wait: bool) {
-        let Some(result) = take_preparation(&mut self.warm, wait) else {
-            return;
+        use std::sync::mpsc::{RecvError, TryRecvError};
+        let Some(receive) = self.warm.as_ref() else { return };
+        let result = if wait {
+            Some(receive.recv())
+        } else {
+            match receive.try_recv() {
+                Ok(v) => Some(Ok(v)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(RecvError)),
+            }
         };
+        let Some(result) = result else { return };
+        self.warm = None;
         match result {
             Ok(Ok(mut g)) if self.gfx.is_none() => {
                 g.set_text(self.text.clone());
@@ -800,13 +660,7 @@ impl App {
             Ok(Err(_)) | Err(_) => self.capture_warmup.failed(Instant::now()),
             _ => {}
         }
-        if !wait && self.idle_before_first_capture() {
-            mem::trim();
-        }
-    }
-
-    fn idle_before_first_capture(&self) -> bool {
-        self.capture_warmup.first_capture_pending
+        let idle = self.capture_warmup.first_capture_pending
             && !self.quitting
             && !session::ending()
             && self.session.is_none()
@@ -819,7 +673,10 @@ impl App {
             && self.pending_pins.is_empty()
             && self.saving == 0
             && self.pending_save.is_none()
-            && self.writes_pending() == 0
+            && self.writes_pending() == 0;
+        if !wait && idle {
+            mem::trim();
+        }
     }
 
     fn finish_recording(&mut self, id: u64, res: Result<PathBuf, String>) {
@@ -846,7 +703,7 @@ impl App {
                     return;
                 }
                 self.saving += 1;
-                record_failed(&e, Some(SaveDone(self.proxy.clone())));
+                record_failed(&e, Some(DropEvent(self.proxy.clone(), || UserEvent::RecordSaved)));
                 return;
             }
         };
@@ -855,7 +712,7 @@ impl App {
         let auto_save = self.config.auto_save || quiet || self.quitting;
         let unsaved = Unsaved::new(tmp, stem, self.config.save_dir.clone());
         self.saving += 1;
-        let done = SaveDone(self.proxy.clone());
+        let done = DropEvent(self.proxy.clone(), || UserEvent::RecordSaved);
         std::thread::spawn(move || {
             let _done = done;
             let u = unsaved;
@@ -869,19 +726,19 @@ impl App {
                     _ => "GIF animation",
                 };
                 match dialogs::save_formats_token(u.dialog, None, &u.stem, &[(label, ext)]) {
-                    Ok(Some((mut path, _))) => {
-                        ensure_extension(&mut path, ext);
-                        Ok(Some(path))
+                    Ok(Some((mut path, _, overwrite))) => {
+                        let changed = append_missing_extension(&mut path, ext);
+                        Ok(Some(record::SaveDestination::Chosen { path, overwrite: overwrite && !changed }))
                     }
                     Ok(None) => Ok(None),
                     Err(e) => Err(format!("{e:#}")),
                 }
             });
-            let mut file = locked(&u.file);
+            let mut file = crate::par::lock(&u.file);
             let Some(tmp) = file.take() else { return };
             let dest = match chosen {
-                None => record::claim_name(&u.save_dir, &u.stem, ext).map_err(|e| e.to_string()),
-                Some(Ok(Some(path))) => Ok(path),
+                None => record::SaveDestination::automatic(&u.save_dir, &u.stem, ext).map_err(|e| e.to_string()),
+                Some(Ok(Some(destination))) => Ok(destination),
                 Some(Ok(None)) => {
                     let _ = std::fs::remove_file(&tmp);
                     return;
@@ -904,38 +761,36 @@ impl App {
         self.remember_convert_options();
         recbar::close();
         self.stop_recorder(false);
-        app_convert::cancel_all(&self.converting);
-        if self.quitting || quit_ready(self.recordings_done(), self.writes_pending(), None, Instant::now()) {
+        self.converting.iter().for_each(|p| p.cancel.store(true, Relaxed));
+        if self.quitting || (self.recordings_done() && self.writes_pending() == 0) {
             return el.exit();
         }
         self.quitting = true;
         self.quit_by = Some(Instant::now() + QUIT_WAIT);
-        self.hide_while_quitting();
-        if self.saving > 0 {
-            std::thread::spawn(save_waiting);
+        unsafe {
+            if let Ok(m) = CreateMutexW(None, true, QUITTING) && GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(m);
+            }
         }
-    }
-
-    fn hide_while_quitting(&mut self) {
-        mark_quitting(QUITTING);
         self.tray_check = None;
-        TRAY_HWND.store(0, std::sync::atomic::Ordering::Relaxed);
+        TRAY_HWND.store(0, Relaxed);
         self._tray = None;
         if self.settings.is_some() {
             self.close_settings();
         }
-        self.unregister_hotkeys();
+        Action::ALL.into_iter().for_each(|a| {
+            self.unregister_one(a);
+        });
+        self.suspended.clear();
         if self.convert.is_some() {
             self.close_convert();
         }
         for p in &mut self.pins {
             p.set_hidden(true);
         }
-    }
-
-    fn session_ending(&mut self) {
-        recbar::close();
-        self.stop_recorder(false);
+        if self.saving > 0 {
+            std::thread::spawn(save_waiting);
+        }
     }
 
     fn recordings_done(&self) -> bool {
@@ -947,13 +802,12 @@ impl App {
     }
 
     fn quit_if_waiting(&self, el: &ActiveEventLoop) {
-        if self.quitting && quit_ready(self.recordings_done(), self.writes_pending(), self.quit_by, Instant::now()) {
+        if self.quitting && self.recordings_done() && (self.writes_pending() == 0 || self.quit_by.is_some_and(|at| Instant::now() >= at)) {
             el.exit();
         }
     }
 
     fn take_foreground(&self) {
-        use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
         if let Some(h) = self.window.as_ref().and_then(|w| hwnd_of(w)) {
             unsafe {
                 let _ = SetForegroundWindow(h);
@@ -961,9 +815,51 @@ impl App {
         }
     }
 
-    fn write_shot(&mut self, target: SaveTarget, params: convert::Params, w: u32, h: u32, px: Vec<u8>) {
+    fn write_shot(&mut self, mut target: SaveTarget, params: convert::Params, w: u32, h: u32, rgba: Vec<u8>) {
         self.writing += 1;
-        write_in_background(target, params, w, h, px, ShotDone(self.proxy.clone()));
+        let done = DropEvent(self.proxy.clone(), || UserEvent::ShotWritten);
+        std::thread::spawn(move || {
+            par::lower_priority();
+            let mut ext = params.kind.ext();
+            let bytes = match convert::encode(&params, w, h, &rgba) {
+                Ok(b) => b,
+                Err(_) => {
+                    beep();
+                    let fast_png = convert::Params { png_level: convert::PngLevel::Fast, ..convert::Params::new(convert::Kind::Png) };
+                    match convert::encode(&fast_png, w, h, &rgba) {
+                        Ok(b) => {
+                            target.png_fallback();
+                            ext = "png";
+                            b
+                        }
+                        Err(e) => {
+                            drop(done);
+                            convert::message_box(&format!("Snipping couldn't encode the screenshot.\n\n{e:#}\n\nThe screenshot was not saved."));
+                            return;
+                        }
+                    }
+                }
+            };
+            drop(rgba);
+            let Err(e) = target.write(ext, &bytes) else { return };
+            let (stem, wanted) = match &target {
+                SaveTarget::Folder { dir, stem } => (stem.clone(), dir.display().to_string()),
+                SaveTarget::File { path, .. } => (path.file_stem().map_or_else(|| "Snipping".into(), |s| s.to_string_lossy().into_owned()), path.display().to_string()),
+            };
+            beep();
+            let fallback = config::default_save_dir();
+            let saved = if matches!(&target, SaveTarget::Folder { dir, .. } if *dir == fallback) {
+                None
+            } else {
+                convert::prepare_output_path(&fallback, &stem, ext).and_then(|p| write_unique(&p, &bytes)).ok()
+            };
+            drop(done);
+            let outcome = match &saved {
+                Some(p) => format!("It was saved here instead:\n\n{}", p.display()),
+                None => "The screenshot was not saved.".to_string(),
+            };
+            convert::message_box(&format!("Snipping couldn't save the screenshot to {}.\n\n{e}\n\n{outcome}", short_path(&wanted, 64)));
+        });
     }
 
     fn start_capture(&mut self, copy_on_select: bool, record: bool) {
@@ -981,16 +877,12 @@ impl App {
         }
         if menu::finish_fade() {
             unsafe {
-                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                let _ = DwmFlush();
             }
         }
-        let frame = match capture::capture_virtual_screen() {
+        let frame = match capture::capture_virtual_screen(&self.config.privacy, hwnd_of(&window)) {
             Ok(f) => f,
-            Err(_) => {
-                self.gfx_deadline = Some(self.capture_warmup.idle_deadline(Instant::now()));
-                beep();
-                return;
-            }
+            Err(_) => return self.abort_capture_gpu(),
         };
         if !warm_before_capture && self.gfx.is_none() && self.warm.is_none() {
             self.warm_up_gpu();
@@ -1003,22 +895,16 @@ impl App {
                     g.set_text(self.text.clone());
                     self.gfx = Some(g);
                 }
-                Err(_) => {
-                    self.gfx_deadline = Some(self.capture_warmup.idle_deadline(Instant::now()));
-                    beep();
-                    return;
-                }
+                Err(_) => return self.abort_capture_gpu(),
             }
         }
         let Some(gfx) = &mut self.gfx else { return };
         let window = &window;
         if gfx.set_frame(frame.w, frame.h, frame.bgra()).is_err() {
-            self.gfx_deadline = Some(self.capture_warmup.idle_deadline(Instant::now()));
-            beep();
+            self.abort_capture_gpu();
             return;
         }
         {
-            use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
             let mut p = POINT::default();
             if unsafe { GetCursorPos(&mut p) }.is_ok() {
                 self.cursor = ((p.x - frame.x) as f32, (p.y - frame.y) as f32);
@@ -1036,6 +922,16 @@ impl App {
         window.focus_window();
         window.request_redraw();
         self.gfx_deadline = None;
+        let mut styles = [Style::default(); 9];
+        if self.config.remember_colors {
+            for ((st, v), o) in styles.iter_mut().zip(&self.config.colors).zip(&self.config.options) {
+                if let Some((color, custom)) = config::parse_color(v) {
+                    st.color = color;
+                    st.custom = custom;
+                }
+                config::apply_options(o, st);
+            }
+        }
         self.session = Some(Session {
             frame,
             geom_fixes: 0,
@@ -1056,7 +952,7 @@ impl App {
             layer: None,
             tb: None,
             tool: None,
-            styles: initial_styles(&self.config),
+            styles,
             glides: Vec::new(),
             picking: None,
             slider_drag: None,
@@ -1067,7 +963,8 @@ impl App {
             editing: false,
             edit: None,
         });
-        self.capture_warmup.captured();
+        self.capture_warmup.first_capture_pending = false;
+        self.capture_warmup.retry_at = None;
     }
 
     fn end_capture(&mut self) {
@@ -1112,16 +1009,7 @@ impl App {
         }
     }
 
-    fn current_rect(&self) -> Option<[f32; 4]> {
-        let s = self.session.as_ref()?;
-        match s.sel {
-            Sel::None => s.hover,
-            Sel::Dragging { from, to } => Some(drag_rect(from, to, s.press_hover, s.frame.w as f32, s.frame.h as f32)),
-            Sel::Done(r) => Some(r),
-        }
-    }
-
-    fn layer_op(&mut self, op: LayerOp) {
+    fn layer_do(&mut self, f: impl FnOnce(&mut Layer, &Ctx) -> Region) {
         let (Some(s), Some(g)) = (self.session.as_mut(), self.gfx.as_mut()) else {
             return;
         };
@@ -1130,21 +1018,7 @@ impl App {
             return;
         };
         let cx = Ctx { frame: &s.frame, origin: layer.origin, text: self.text.as_deref(), shaper: self.shaper.as_deref(), scale: s.scale };
-        let region = match op {
-            LayerOp::SetLive(a) => layer.set_live(a, &cx),
-            LayerOp::Commit(a) => layer.commit(a, &cx),
-            LayerOp::Undo => layer.undo(&cx),
-            LayerOp::Redo => layer.redo(&cx),
-            LayerOp::Erase(p, tol) => layer.erase_at(p, tol, &cx).unwrap_or([0; 4]),
-            LayerOp::Refresh => layer.refresh(&cx),
-            LayerOp::Deselect => layer.deselect(&cx),
-            LayerOp::SelectAt(p, tol) => layer.select_at(p, tol, &cx).unwrap_or([0; 4]),
-            LayerOp::BeginEdit => layer.begin_edit(&cx).map_or([0; 4], |(_, r)| r),
-            LayerOp::EndEdit(changed) => layer.end_edit(changed, &cx),
-            LayerOp::Delete => layer.delete_selected(&cx).unwrap_or([0; 4]),
-            LayerOp::Restyle(tool, st) if layer.selected().is_some_and(|a| a.tool() == tool) => layer.restyle_selected(&st, s.scale, &cx).unwrap_or([0; 4]),
-            LayerOp::Restyle(..) => [0; 4],
-        };
+        let region = f(layer, &cx);
         g.update_layer(region, layer.region_bytes(region));
         self.request_redraw();
     }
@@ -1231,7 +1105,7 @@ impl App {
         };
         let Some(tool) = s.tool else { return };
         let st = s.styles[tool.index()];
-        self.layer_op(LayerOp::Restyle(tool, st));
+        self.layer_do(|l, cx| if l.selected().is_some_and(|a| a.tool() == tool) { l.restyle_selected(&st, cx.scale, cx).unwrap_or([0; 4]) } else { [0; 4] });
     }
 
     fn edit_move(&mut self, shift: bool) {
@@ -1250,7 +1124,7 @@ impl App {
         e.lifted = true;
         let (handle, start, orig) = (e.handle, e.start, e.orig.clone());
         if first {
-            self.layer_op(LayerOp::BeginEdit);
+            self.layer_do(|l, cx| l.begin_edit(cx).map_or([0; 4], |(_, r)| r));
         }
         let next = match handle {
             None => {
@@ -1260,7 +1134,7 @@ impl App {
             }
             Some(h) => self.layer_query(|_, cx| orig.dragged(h, held, shift, cx)).unwrap_or(orig),
         };
-        self.layer_op(LayerOp::SetLive(Some(next)));
+        self.layer_do(|l, cx| l.set_live(Some(next), cx));
     }
 
     fn finish_edit(&mut self) {
@@ -1272,7 +1146,7 @@ impl App {
             return;
         }
         let changed = s.layer.as_ref().and_then(|l| l.live.as_ref()).is_some_and(|a| *a != e.orig);
-        self.layer_op(LayerOp::EndEdit(changed));
+        self.layer_do(|l, cx| l.end_edit(changed, cx));
         self.rerender_ui();
     }
 
@@ -1296,30 +1170,19 @@ impl App {
         self.request_redraw();
     }
 
-    fn flush_ui(&mut self) {
-        let (Some(s), Some(g)) = (self.session.as_mut(), self.gfx.as_mut()) else {
-            return;
-        };
-        if !std::mem::take(&mut s.ui_dirty) {
-            return;
+    fn sync_stroke_size(&mut self) {
+        self.rerender_ui();
+        if let Some(s) = self.session.as_mut()
+            && s.editing
+            && s.tool == Some(Tool::Text)
+        {
+            let size = text_size(s.styles[Tool::Text.index()].width, s.scale);
+            if s.layer.as_mut().is_some_and(|l| l.set_live_size(size)) {
+                self.layer_do(Layer::refresh);
+                self.update_ime_area();
+            }
         }
-        let now = Instant::now();
-        let glide = s.glide_frame(now);
-        let Some(t) = s.tb.as_mut() else { return };
-        let style = s.tool.map_or(Style::default(), |t| s.styles[t.index()]);
-        let st = UiState {
-            tool: s.tool,
-            style,
-            can_undo: s.layer.as_ref().is_some_and(|l| l.can_undo()),
-            can_redo: s.layer.as_ref().is_some_and(|l| l.can_redo()),
-            knob: s.slider_t.filter(|t| 1 + (t * 11.0).round() as u32 == style.width),
-            knob2: s.strength_t.filter(|t| 1 + (t * 11.0).round() as u32 == style.strength as u32),
-            dark: s.dark,
-            glide,
-            fx: t.fx.iter().map(|f| f.levels(now)).collect(),
-        };
-        t.tb.draw(&mut t.pix, t.hover, &st);
-        g.update_ui(t.pix.data());
+        self.restyle_selected();
     }
 
     fn finalize_selection(&mut self) {
@@ -1360,19 +1223,6 @@ impl App {
         }
     }
 
-    fn finish_adjust(&mut self) {
-        let (Some(s), Some(_)) = (self.session.as_mut(), self.gfx.as_ref()) else {
-            return;
-        };
-        if s.adjust.take().is_none() || !matches!(s.sel, Sel::Done(_)) {
-            return;
-        }
-        if s.tb.is_none() {
-            self.place_toolbar();
-        }
-        self.request_redraw();
-    }
-
     fn place_toolbar(&mut self) -> bool {
         let (Some(s), Some(g)) = (self.session.as_mut(), self.gfx.as_mut()) else {
             return false;
@@ -1386,26 +1236,40 @@ impl App {
             .and_then(|w| {
                 w.available_monitors().find_map(|m| {
                     let (p, sz) = (m.position(), m.size());
-                    let b = [(p.x - s.frame.x) as f32, (p.y - s.frame.y) as f32, (p.x - s.frame.x) as f32 + sz.width as f32, (p.y - s.frame.y) as f32 + sz.height as f32];
-                    (center_x >= b[0] && center_x < b[2] && center_y >= b[1] && center_y < b[3]).then_some(b)
+                    let b = [(p.x - s.frame.x) as f32, (p.y - s.frame.y) as f32, sz.width as f32, sz.height as f32];
+                    settings::rect_contains(b, center_x, center_y).then_some([b[0], b[1], b[0] + b[2], b[1] + b[3]])
                 })
             })
             .unwrap_or([0.0, 0.0, fw, fh]);
-        let (tb, origin) = toolbar_layout(s.scale, s.tool, r, [mx0, my0, mx1, my1]);
+        let (tb, origin) = {
+            let gap = 8.0 * s.scale;
+            let mut tb = Toolbar::new(s.scale, s.tool, false);
+            let (total_w, total_h) = (tb.w as f32 - 2.0 * tb.margin, tb.h as f32 - 2.0 * tb.margin);
+            let x = (r[2] - tb.pill[2]).min(mx1 - total_w).max(mx0);
+            let mut y = r[3] + gap;
+            if y + total_h > my1 {
+                tb = Toolbar::new(s.scale, s.tool, true);
+                y = r[1] - gap - total_h;
+                if y < my0 {
+                    y = (r[3].min(my1) - gap - total_h).max(my0);
+                }
+            }
+            let m = tb.margin;
+            (tb, (x - m, y - m))
+        };
         let same = s.tb.as_ref().is_some_and(|o| o.origin == origin && o.tb.w == tb.w && o.tb.h == tb.h && o.tb.pill == tb.pill && o.tb.opt_pill == tb.opt_pill && o.tb.items == tb.items);
         if same {
             self.rerender_ui();
             return true;
         }
+        let Some(pix) = Pixmap::new(tb.w, tb.h) else { return false };
         g.set_ui(tb.w, tb.h, origin, tb.pill, tb.opt_pill);
-        if let Some(pix) = Pixmap::new(tb.w, tb.h) {
-            let old = s.tb.take();
-            let kept = |i: usize| old.as_ref().filter(|o| o.tb.items.get(i) == tb.items.get(i));
-            let fx = (0..tb.items.len()).map(|i| kept(i).and_then(|o| o.fx.get(i).copied()).unwrap_or_else(ItemFx::new)).collect();
-            let hover = old.as_ref().and_then(|o| o.hover).filter(|i| kept(*i).is_some());
-            let pressed = old.as_ref().and_then(|o| o.pressed).filter(|i| kept(*i).is_some());
-            s.tb = Some(TbState { tb, pix, origin, hover, fx, pressed, held_in: pressed.is_some() });
-        }
+        let old = s.tb.take();
+        let kept = |i: usize| old.as_ref().filter(|o| o.tb.items.get(i) == tb.items.get(i));
+        let fx = (0..tb.items.len()).map(|i| kept(i).and_then(|o| o.fx.get(i).copied()).unwrap_or(ItemFx { hover: Tween::at(0.0), press: Tween::at(0.0), press_ms: PRESS_IN_MS })).collect();
+        let hover = old.as_ref().and_then(|o| o.hover).filter(|i| kept(*i).is_some());
+        let pressed = old.as_ref().and_then(|o| o.pressed).filter(|i| kept(*i).is_some());
+        s.tb = Some(TbState { tb, pix, origin, hover, fx, pressed, held_in: pressed.is_some() });
         self.rerender_ui();
         false
     }
@@ -1413,13 +1277,7 @@ impl App {
     fn clear_selection(&mut self) {
         self.cancel_text();
         if let (Some(s), Some(g)) = (self.session.as_mut(), self.gfx.as_mut()) {
-            s.sel = Sel::None;
-            s.layer = None;
-            s.tb = None;
-            s.tool = None;
-            s.dragging = false;
-            s.adjust = None;
-            s.edit = None;
+            (s.sel, s.layer, s.tb, s.tool, s.dragging, s.adjust, s.edit) = (Sel::None, None, None, None, false, None, None);
             s.cur_icon = CursorIcon::Crosshair;
             s.hover = snap::pick(&s.windows, self.cursor);
             g.clear_layer();
@@ -1439,7 +1297,7 @@ impl App {
 
     fn start_annot(&mut self) {
         self.finish_text();
-        self.layer_op(LayerOp::Deselect);
+        self.layer_do(Layer::deselect);
         let Some(p) = self.frame_cursor() else { return };
         let Some(s) = self.session.as_mut() else {
             return;
@@ -1447,34 +1305,28 @@ impl App {
         let Some(tool) = s.tool else { return };
         let style = s.styles[tool.index()];
         let (color, level, sc) = (style.rgb(), style.width as f32, s.scale);
-        let width = level * sc;
-        let dash = style.dash != 0;
+        let (width, fill, dash) = (level * sc, style.fill, style.dash != 0);
         let annot = match tool {
-            Tool::Rect => Annot::Rect { a: p, b: p, color, width, fill: style.fill, dash },
-            Tool::Ellipse => Annot::Ellipse { a: p, b: p, color, width, fill: style.fill, dash },
+            Tool::Rect => Annot::Rect { a: p, b: p, color, width, fill, dash },
+            Tool::Ellipse => Annot::Ellipse { a: p, b: p, color, width, fill, dash },
             Tool::Arrow => Annot::Arrow { a: p, b: p, color, width, style: style.arrow, dash },
             Tool::Pen => Annot::Pen { pts: vec![p], color, width, dash },
             Tool::Marker => Annot::Marker { pts: vec![p], color, width },
             Tool::Mosaic => {
-                let blur = style.mosaic == 1;
-                let block = annot::mosaic_block(style.strength as f32, sc);
-                if style.fill == 0 {
-                    let d = annot::brush_diameter(level, sc);
-                    Annot::Mosaic { a: p, b: p, pts: vec![p], brush: d, blur, block }
-                } else {
-                    Annot::Mosaic { a: p, b: p, pts: Vec::new(), brush: 0.0, blur, block }
-                }
+                let (blur, block) = (style.mosaic == 1, annot::mosaic_block(style.strength as f32, sc));
+                let (pts, brush) = if fill == 0 { (vec![p], annot::brush_diameter(level, sc)) } else { (Vec::new(), 0.0) };
+                Annot::Mosaic { a: p, b: p, pts, brush, blur, block }
             }
             Tool::Eraser => {
                 s.dragging = true;
-                self.layer_op(LayerOp::Erase(p, (3.0 + 1.2 * level) * sc));
+                self.layer_do(|l, cx| l.erase_at(p, (3.0 + 1.2 * level) * sc, cx).unwrap_or([0; 4]));
                 self.rerender_ui();
                 return;
             }
             Tool::Number => {
-                let n = s.layer.as_ref().map_or(0, |l| l.items.iter().filter(|a| matches!(a, Annot::Number { .. })).count());
-                let n = n as u32 + 1;
-                self.layer_op(LayerOp::Commit(Annot::Number { pos: p, n, color, radius: annot::number_radius(level, sc) }));
+                let n = s.layer.as_ref().map_or(1, |l| l.next_number());
+                let radius = annot::number_radius(level, sc);
+                self.layer_do(|l, cx| l.commit(Annot::Number { pos: p, n, color, radius }, cx));
                 self.rerender_ui();
                 return;
             }
@@ -1484,71 +1336,51 @@ impl App {
                 let Some(s) = self.session.as_mut() else {
                     return;
                 };
-                let size = text_size(style.width, sc);
+                let (size, bold) = (text_size(style.width, sc), style.bold != 0);
                 s.editing = true;
                 let pos = (p.0, p.1 - size * 0.7);
                 if let Some(w) = &self.window {
                     w.set_ime_allowed(true);
                     w.set_ime_cursor_area(PhysicalPosition::new(pos.0, pos.1 + size * 1.4), PhysicalSize::new(10u32, 20u32));
                 }
-                self.layer_op(LayerOp::SetLive(Some(Annot::Text { pos, text: String::new(), preedit: String::new(), color, size, bold: style.bold != 0, caret: true })));
+                let text = Annot::Text { pos, text: String::new(), preedit: String::new(), color, size, bold, caret: true };
+                self.layer_do(|l, cx| l.set_live(Some(text), cx));
                 return;
             }
         };
         s.dragging = true;
-        self.layer_op(LayerOp::SetLive(Some(annot)));
+        self.layer_do(|l, cx| l.set_live(Some(annot), cx));
     }
 
-    fn finish_annot(&mut self) {
-        let Some(s) = self.session.as_mut() else {
-            return;
+    fn end_text_edit(&mut self) -> bool {
+        let Some(s) = self.session.as_mut().filter(|s| s.editing) else {
+            return false;
         };
-        s.dragging = false;
-        if s.tool == Some(Tool::Eraser) {
-            self.rerender_ui();
-            return;
-        }
-        let live = s.layer.as_ref().and_then(|l| l.live.clone());
-        match live {
-            Some(a) if !a.is_tiny() => self.layer_op(LayerOp::Commit(a)),
-            _ => self.layer_op(LayerOp::SetLive(None)),
-        }
-        self.rerender_ui();
-    }
-
-    fn finish_text(&mut self) {
-        let Some(s) = self.session.as_mut() else {
-            return;
-        };
-        if !s.editing {
-            return;
-        }
         s.editing = false;
-        let live = s.layer.as_mut().and_then(|l| l.live.take());
         if let Some(w) = &self.window {
             w.set_ime_allowed(false);
         }
+        true
+    }
+
+    fn finish_text(&mut self) {
+        if !self.end_text_edit() {
+            return;
+        }
+        let live = self.session.as_mut().and_then(|s| s.layer.as_mut()).and_then(|l| l.live.take());
         match live {
             Some(Annot::Text { pos, text, color, size, bold, .. }) if !text.trim().is_empty() => {
-                self.layer_op(LayerOp::Commit(Annot::Text { pos, text, preedit: String::new(), color, size, bold, caret: false }));
+                self.layer_do(|l, cx| l.commit(Annot::Text { pos, text, preedit: String::new(), color, size, bold, caret: false }, cx));
             }
-            _ => self.layer_op(LayerOp::SetLive(None)),
+            _ => self.layer_do(|l, cx| l.set_live(None, cx)),
         }
         self.rerender_ui();
     }
 
     fn cancel_text(&mut self) {
-        let Some(s) = self.session.as_mut() else {
-            return;
-        };
-        if !s.editing {
-            return;
+        if self.end_text_edit() {
+            self.layer_do(|l, cx| l.set_live(None, cx));
         }
-        s.editing = false;
-        if let Some(w) = &self.window {
-            w.set_ime_allowed(false);
-        }
-        self.layer_op(LayerOp::SetLive(None));
     }
 
     fn type_text(&mut self, input: &str) {
@@ -1559,46 +1391,7 @@ impl App {
         if let Some(t) = l.live_text_mut() {
             t.extend(input.chars().filter(|c| !c.is_control()));
             l.set_live_preedit(String::new());
-            self.layer_op(LayerOp::Refresh);
-            self.update_ime_area();
-        }
-    }
-
-    fn preedit_text(&mut self, input: String) {
-        let Some(s) = self.session.as_mut() else {
-            return;
-        };
-        if !s.editing {
-            return;
-        }
-        if let Some(l) = s.layer.as_mut() {
-            l.set_live_preedit(input);
-        }
-        self.layer_op(LayerOp::Refresh);
-    }
-
-    fn on_char(&mut self, c: char) {
-        if picker::is_open() {
-            return;
-        }
-        if self.settings_char(c) || self.convert_char(c) {
-            return;
-        }
-        if !self.session.as_ref().is_some_and(|s| s.editing) {
-            return;
-        }
-        self.type_text(c.encode_utf8(&mut [0; 4]));
-    }
-
-    fn backspace_text(&mut self) {
-        let Some(s) = self.session.as_mut() else {
-            return;
-        };
-        if let Some(t) = s.layer.as_mut().and_then(|l| l.live_text_mut()) {
-            if let Some((i, _)) = t.grapheme_indices(true).next_back() {
-                t.truncate(i);
-            }
-            self.layer_op(LayerOp::Refresh);
+            self.layer_do(Layer::refresh);
             self.update_ime_area();
         }
     }
@@ -1612,74 +1405,6 @@ impl App {
         };
         let width = sh.borrow_mut().width(text, *size, *bold);
         w.set_ime_cursor_area(PhysicalPosition::new(pos.0 + width, pos.1 + size * 1.3), PhysicalSize::new(10u32, 20u32));
-    }
-
-    fn resize_live_text(&mut self) {
-        let Some(s) = self.session.as_mut() else {
-            return;
-        };
-        if !s.editing || s.tool != Some(Tool::Text) {
-            return;
-        }
-        let size = text_size(s.styles[Tool::Text.index()].width, s.scale);
-        if s.layer.as_mut().is_some_and(|l| l.set_live_size(size)) {
-            self.layer_op(LayerOp::Refresh);
-            self.update_ime_area();
-        }
-    }
-
-    fn open_color_picker(&mut self) {
-        let Some(text) = self.text.clone() else {
-            return;
-        };
-        let Some(s) = self.session.as_ref() else {
-            return;
-        };
-        let (Some(t), Some(tool)) = (s.tb.as_ref(), s.tool) else {
-            return;
-        };
-        let Some(r) = t.tb.items.iter().find(|(i, _)| *i == Item::CustomColor).map(|(_, r)| *r) else {
-            return;
-        };
-        let style = s.styles[tool.index()];
-        let at = ((s.frame.x as f32 + t.origin.0 + r[0]).round() as i32, (s.frame.y as f32 + t.origin.1 + r[1] + r[3] + 8.0 * s.scale).round() as i32);
-        let (ti, prev_color, prev_custom) = (tool.index(), style.color, style.custom);
-        let proxy = self.proxy.clone();
-        picker::show(at, style.rgb(), s.scale, s.dark, text, move |rgb, pick| {
-            let ev = match pick {
-                picker::Pick::Cancel => UserEvent::PickColor(ti, prev_color, prev_custom, true),
-                _ => UserEvent::PickColor(ti, prev_color, Some(rgb), pick == picker::Pick::Commit),
-            };
-            let _ = proxy.send_event(ev);
-        });
-        if let Some(s) = self.session.as_mut()
-            && picker::is_open()
-        {
-            s.picking = Some((ti, prev_color, prev_custom));
-        }
-    }
-
-    fn on_pick_color(&mut self, tool: usize, color: usize, custom: Option<[u8; 3]>, done: bool) {
-        let Some(s) = self.session.as_mut() else {
-            return;
-        };
-        if tool >= s.styles.len() {
-            return;
-        }
-        s.styles[tool].color = color;
-        s.styles[tool].custom = custom;
-        if done {
-            s.picking = None;
-        }
-        let rgb = s.styles[tool].rgb();
-        if s.tool.is_some_and(|t| t.index() == tool)
-            && let Some(l) = s.layer.as_mut()
-        {
-            l.set_live_color(rgb);
-        }
-        self.restyle_selected();
-        self.layer_op(LayerOp::Refresh);
-        self.rerender_ui();
     }
 
     fn remember_styles(&mut self) {
@@ -1717,7 +1442,7 @@ impl App {
         match item {
             Item::Tool(t) => {
                 self.finish_text();
-                self.layer_op(LayerOp::Deselect);
+                self.layer_do(Layer::deselect);
                 if t == Tool::Text {
                     self.poll_shaper(false);
                 }
@@ -1731,18 +1456,34 @@ impl App {
             Item::Swatch(i) => {
                 if let Some(s) = self.session.as_mut() {
                     if let Some(t) = s.tool {
-                        s.styles[t.index()].color = i;
-                        s.styles[t.index()].custom = None;
+                        let st = &mut s.styles[t.index()];
+                        (st.color, st.custom) = (i, None);
                     }
                     if let Some(l) = s.layer.as_mut() {
                         l.set_live_color(PALETTE[i]);
                     }
                 }
-                self.restyle_selected();
-                self.layer_op(LayerOp::Refresh);
-                self.rerender_ui();
+                self.refresh_style();
             }
-            Item::CustomColor => self.open_color_picker(),
+            Item::CustomColor => {
+                if let Some(text) = self.text.clone()
+                    && let Some(s) = self.session.as_mut()
+                    && let (Some(t), Some(tool)) = (s.tb.as_ref(), s.tool)
+                    && let Some(r) = t.tb.items.iter().find(|(i, _)| *i == Item::CustomColor).map(|(_, r)| *r)
+                {
+                    let style = s.styles[tool.index()];
+                    let at = ((s.frame.x as f32 + t.origin.0 + r[0]).round() as i32, (s.frame.y as f32 + t.origin.1 + r[1] + r[3] + 8.0 * s.scale).round() as i32);
+                    let (ti, col, cust) = (tool.index(), style.color, style.custom);
+                    let proxy = self.proxy.clone();
+                    picker::show(at, style.rgb(), s.scale, s.dark, text, move |rgb, pick| {
+                        let ev = if pick == picker::Pick::Cancel { (cust, true) } else { (Some(rgb), pick == picker::Pick::Commit) };
+                        let _ = proxy.send_event(UserEvent::PickColor(ti, col, ev.0, ev.1));
+                    });
+                    if picker::is_open() {
+                        s.picking = Some((ti, col, cust));
+                    }
+                }
+            }
             Item::Fill(_) | Item::ArrowStyle(_) | Item::Dash | Item::MosaicKind(_) | Item::MosaicShape(_) | Item::Bold => {
                 let marks = toolbar::group(item).and_then(|g| self.glide_marks(&[g]));
                 if let Some(s) = self.session.as_mut()
@@ -1763,44 +1504,42 @@ impl App {
                         l.set_live_bold(bold);
                     }
                 }
-                self.restyle_selected();
-                self.layer_op(LayerOp::Refresh);
-                self.rerender_ui();
+                self.refresh_style();
                 self.start_glides(marks, true);
             }
             Item::Slider | Item::Strength => {}
             Item::Reset => {
                 self.finish_text();
-                self.layer_op(LayerOp::Deselect);
+                self.layer_do(Layer::deselect);
                 picker::dismiss_silently();
                 let marks = self.glide_marks(&[1, 2, 3]);
                 if let Some(s) = self.session.as_mut() {
                     s.styles = [Style::default(); 9];
-                    s.picking = None;
-                    s.slider_t = None;
-                    s.strength_t = None;
+                    (s.picking, s.slider_t, s.strength_t) = (None, None, None);
                     if let Some(l) = s.layer.as_mut() {
                         l.set_live_color(Style::default().rgb());
                         l.set_live_bold(false);
                     }
                 }
-                self.layer_op(LayerOp::Refresh);
+                self.layer_do(Layer::refresh);
                 self.rerender_ui();
                 self.start_glides(marks, true);
             }
-            Item::Undo => {
+            Item::Undo => self.history_op(Layer::undo),
+            Item::Redo => self.history_op(Layer::redo),
+            Item::Pin => {
                 self.finish_text();
-                self.layer_op(LayerOp::Undo);
-                self.sync_tool_to_selection();
-                self.rerender_ui();
+                if let Some((w, h, rgba)) = self.selection_pixels() {
+                    if !pin::size_ok(w, h) {
+                        beep();
+                    } else if let Some(s) = self.session.as_ref()
+                        && let Sel::Done(r) = s.sel
+                    {
+                        self.pending_pins.push(PendingPin { rgba, w, h, place: pin::Place::At(s.frame.x + r[0] as i32, s.frame.y + r[1] as i32) });
+                        self.end_capture();
+                    }
+                }
             }
-            Item::Redo => {
-                self.finish_text();
-                self.layer_op(LayerOp::Redo);
-                self.sync_tool_to_selection();
-                self.rerender_ui();
-            }
-            Item::Pin => self.pin_selection(),
             Item::Save => self.save_selection(),
             Item::Close => self.end_capture(),
             Item::Confirm => self.copy_selection(),
@@ -1825,7 +1564,13 @@ impl App {
         let Some((w, h, px)) = self.selection_pixels() else {
             return;
         };
-        let (x, y) = self.selection_origin();
+        let (x, y) = match self.session.as_ref() {
+            Some(s) => match s.sel {
+                Sel::Done(r) => (s.frame.x + r[0] as i32, s.frame.y + r[1] as i32),
+                _ => (0, 0),
+            },
+            None => (0, 0),
+        };
         let proxy = self.proxy.clone();
         self.end_capture();
         std::thread::spawn(move || {
@@ -1839,7 +1584,8 @@ impl App {
                 drop(px);
                 false
             };
-            convert::message_box(&copy_failed_text(e, pinned));
+            let outcome = if pinned { "It's pinned on the screen, so you can copy or save it from there." } else { "The screenshot was not kept." };
+            convert::message_box(&format!("Snipping couldn't copy the screenshot to the clipboard.\n\n{}.\n\n{outcome}", sentence(e)));
         });
     }
 
@@ -1867,12 +1613,11 @@ impl App {
             self.save_redraw_until = None;
             self.request_redraw();
             std::thread::spawn(move || {
-                let owner = owner.map(|v| windows::Win32::Foundation::HWND(v as *mut std::ffi::c_void));
+                let owner = owner.map(|v| HWND(v as *mut c_void));
                 let ready_proxy = proxy.clone();
                 let res = dialogs::save_formats_token_ready(dialog, owner, &stem, &[(label, ext)], move || {
                     let _ = ready_proxy.send_event(UserEvent::SaveReady(id));
                 })
-                .map(|r| r.map(|(p, _)| p))
                 .map_err(|e| format!("{e:#}"));
                 let _ = proxy.send_event(UserEvent::SaveChosen(id, res));
             });
@@ -1882,56 +1627,70 @@ impl App {
         self.write_shot(target, params, w, h, px);
     }
 
-    fn update_loupe(&mut self) {
-        let (Some(s), Some(g)) = (self.session.as_ref(), self.gfx.as_mut()) else {
-            return;
-        };
-        if !matches!(s.sel, Sel::None | Sel::Dragging { .. }) {
-            g.set_loupe(None, None);
-            self.loupe_info.reset();
-            return;
-        }
-        let (fw, fh) = (s.frame.w as i32, s.frame.h as i32);
-        let (px, py) = ((self.cursor.0 as i32).clamp(0, fw - 1), (self.cursor.1 as i32).clamp(0, fh - 1));
-        let i = (py as usize * fw as usize + px as usize) * 4;
-        let b = s.frame.bgra();
-        let rgb = [b[i + 2], b[i + 1], b[i]];
-        let gpu = loupe::layout(self.cursor, (fw as f32, fh as f32), s.scale);
-        let screen = (s.frame.x + px, s.frame.y + py);
-        let info = self.text.as_deref().and_then(|t| self.loupe_info.render(t, self.ui_bold.as_deref(), &gpu, screen, rgb, s.hex_mode, s.color_copied, s.dark, s.scale));
-        g.set_loupe(Some(gpu), info);
-    }
-
-    fn copy_color(&mut self) {
-        let Some(s) = self.session.as_mut() else {
-            return;
-        };
-        let (fw, fh) = (s.frame.w as i32, s.frame.h as i32);
-        let (px, py) = ((self.cursor.0 as i32).clamp(0, fw - 1), (self.cursor.1 as i32).clamp(0, fh - 1));
-        let i = (py as usize * fw as usize + px as usize) * 4;
-        let b = s.frame.bgra();
-        let text = loupe::color_text([b[i + 2], b[i + 1], b[i]], s.hex_mode);
-        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
-            Ok(()) => s.color_copied = true,
-            Err(_) => beep(),
-        }
-        self.request_redraw();
-    }
-
     fn redraw(&mut self) {
         let now = Instant::now();
         let pulsing = self.pending_save.is_some() || self.save_redraw_until.is_some_and(|until| now < until);
         if !pulsing {
             self.save_redraw_until = None;
         }
-        self.flush_ui();
-        self.update_loupe();
+        if let (Some(s), Some(g)) = (self.session.as_mut(), self.gfx.as_mut())
+            && std::mem::take(&mut s.ui_dirty)
+        {
+            let live: Vec<bool> = s.glides.iter().map(|x| !x.tween.done(now, GLIDE_MS) && s.active_rect(x.group).is_some()).collect();
+            let mut keep = live.into_iter();
+            s.glides.retain(|_| keep.next().unwrap_or(false));
+            let origin = s.tb.as_ref().map_or((0.0, 0.0), |t| t.origin);
+            let glide = s
+                .glides
+                .iter()
+                .filter_map(|x| s.shown_rect(x.group, now).map(|r| (x.group, [r[0] - origin.0, r[1] - origin.1, r[2], r[3]])))
+                .collect();
+            if let Some(t) = s.tb.as_mut() {
+                let style = s.tool.map_or(Style::default(), |t| s.styles[t.index()]);
+                let val = |tw: &Tween, ms| tw.value(now, ms, EASE_OUT).clamp(0.0, 1.0);
+                let st = UiState {
+                    tool: s.tool,
+                    style,
+                    can_undo: s.layer.as_ref().is_some_and(|l| l.can_undo()),
+                    can_redo: s.layer.as_ref().is_some_and(|l| l.can_redo()),
+                    knob: s.slider_t.filter(|t| 1 + (t * 11.0).round() as u32 == style.width),
+                    knob2: s.strength_t.filter(|t| 1 + (t * 11.0).round() as u32 == style.strength as u32),
+                    dark: s.dark,
+                    glide,
+                    fx: t.fx.iter().map(|f| [val(&f.hover, HOVER_MS), val(&f.press, f.press_ms)]).collect(),
+                };
+                t.tb.draw(&mut t.pix, t.hover, &st);
+                g.update_ui(t.pix.data());
+            }
+        }
         if let (Some(s), Some(g)) = (self.session.as_ref(), self.gfx.as_mut()) {
+            if matches!(s.sel, Sel::None | Sel::Dragging { .. }) {
+                let (rgb, (px, py)) = s.cursor_rgb(self.cursor);
+                let gpu = loupe::layout(self.cursor, (s.frame.w as f32, s.frame.h as f32), s.scale);
+                let (scr, bold) = ((s.frame.x + px, s.frame.y + py), self.ui_bold.as_deref());
+                let info = self.text.as_deref().and_then(|t| {
+                    self.loupe_info.render(t, bold, &gpu, scr, rgb, s.hex_mode, s.color_copied, s.dark, s.scale)
+                });
+                g.set_loupe(Some(gpu), info);
+            } else {
+                g.set_loupe(None, None);
+                self.loupe_info.reset();
+            }
             g.set_handles(if matches!(s.sel, Sel::Done(_)) { 4.5 * s.scale } else { 0.0 });
             g.set_light(!s.dark);
         }
-        let rect = self.current_rect();
-        let retry = self.gfx.as_mut().is_some_and(|g| g.draw(rect));
+        let selection = self.session.as_ref().and_then(|s| {
+            let rect = match s.sel {
+                Sel::None => s.hover,
+                Sel::Dragging { from, to } => Some(match s.press_hover {
+                    Some(r) if is_click(from, to) => r,
+                    _ => rect_of(from, to, s.frame.w as f32, s.frame.h as f32),
+                }),
+                Sel::Done(r) => Some(r),
+            }?;
+            Some((rect, &s.frame))
+        });
+        let retry = self.gfx.as_mut().is_some_and(|g| g.draw(selection));
         if self.gfx.as_ref().is_some_and(|g| g.is_lost()) {
             self.gfx = None;
             self.end_capture();
@@ -1944,7 +1703,8 @@ impl App {
         } else {
             self.redraw_retries = 0;
             let gliding = self.session.as_mut().is_some_and(|s| {
-                let busy = !s.glides.is_empty() || s.tb.as_ref().is_some_and(|t| t.animating(now));
+                let fx = |t: &TbState| t.fx.iter().any(|f| !f.hover.done(now, HOVER_MS) || !f.press.done(now, f.press_ms));
+                let busy = !s.glides.is_empty() || s.tb.as_ref().is_some_and(fx);
                 s.ui_dirty |= busy;
                 busy
             });
@@ -1957,15 +1717,13 @@ impl App {
     fn on_move(&mut self) {
         let cursor = self.cursor;
         let shift = self.mods.shift_key();
-        let ctrl = self.mods.control_key();
+        let (text, shaper, ctrl) = (self.text.as_deref(), self.shaper.as_deref(), self.mods.control_key());
         let Some(s) = self.session.as_mut() else {
             return;
         };
         if let Some(idx) = s.slider_drag {
             s.apply_slider(idx, cursor.0);
-            self.rerender_ui();
-            self.resize_live_text();
-            self.restyle_selected();
+            self.sync_stroke_size();
             return;
         }
         if s.edit.is_some() {
@@ -1973,7 +1731,18 @@ impl App {
             return;
         }
         if let Some(adj) = s.adjust {
-            let r = adjusted(adj, cursor, s.frame.w as f32, s.frame.h as f32);
+            let (fw, fh) = (s.frame.w as f32, s.frame.h as f32);
+            let [x0, y0, x1, y1] = adj.start;
+            let (mut dx, mut dy) = ((cursor.0 - adj.press.0).round(), (cursor.1 - adj.press.1).round());
+            let r = if adj.grip.is_move() {
+                dx = dx.clamp(-x0, fw - x1);
+                dy = dy.clamp(-y0, fh - y1);
+                [x0 + dx, y0 + dy, x1 + dx, y1 + dy]
+            } else {
+                    let mv = |on, v: f32, d: f32, lo, hi| if on { (v + d).clamp(lo, hi) } else { v };
+                    let g = adj.grip;
+                    [mv(g.l, x0, dx, 0.0, x1 - MIN_SEL), mv(g.t, y0, dy, 0.0, y1 - MIN_SEL), mv(g.r, x1, dx, x0 + MIN_SEL, fw), mv(g.b, y1, dy, y0 + MIN_SEL, fh)]
+            };
             if r != adj.start && s.tb.is_some() {
                 s.tb = None;
                 if let Some(g) = self.gfx.as_mut() {
@@ -1991,18 +1760,17 @@ impl App {
                 self.request_redraw();
             }
             Sel::Done(_) if s.dragging => {
-                let b = s.layer_reach().unwrap_or([0.0, 0.0, s.frame.w as f32, s.frame.h as f32]);
-                let p = (cursor.0.clamp(b[0], b[2]), cursor.1.clamp(b[1], b[3]));
+                let p = s.clamp_to_layer(cursor);
                 if s.tool == Some(Tool::Eraser) {
                     let tol = (3.0 + 1.2 * s.styles[Tool::Eraser.index()].width as f32) * s.scale;
-                    self.layer_op(LayerOp::Erase(p, tol));
+                    self.layer_do(|l, cx| l.erase_at(p, tol, cx).unwrap_or([0; 4]));
                     self.rerender_ui();
                     return;
                 }
                 if let Some(a) = s.layer.as_mut().and_then(|l| l.live.as_mut()) {
                     a.set_end(p, shift);
                 }
-                self.layer_op(LayerOp::Refresh);
+                self.layer_do(Layer::refresh);
             }
             Sel::Done(r) => {
                 let Some(t) = s.tb.as_mut() else { return };
@@ -2010,16 +1778,35 @@ impl App {
                 let hover = t.tb.hit(lx, ly);
                 let over = t.tb.in_pill(lx, ly);
                 let now = Instant::now();
-                let changed = hover != t.hover;
+                let mut changed = hover != t.hover;
                 t.set_hover(hover, now);
-                let changed = t.follow_press(now) || changed;
+                if let Some(p) = t.pressed {
+                    let inside = t.hover == Some(p);
+                    if inside != t.held_in {
+                        t.held_in = inside;
+                        if let Some(fx) = t.fx.get_mut(p) {
+                            let (to, ms) = if inside { (1.0, PRESS_IN_MS) } else { (0.0, PRESS_OUT_MS) };
+                            fx.press.retarget(to, now, ms, EASE_OUT);
+                            fx.press_ms = ms;
+                        }
+                        changed = true;
+                    }
+                }
                 let icon = if over {
                     CursorIcon::Default
                 } else {
-                    let grip = hit_grip(r, cursor, 6.0 * s.scale, s.tool.is_none());
-                    let (handle, body) = if ctrl { (None, false) } else { s.pick(s.clamp_to_layer(cursor), self.text.as_deref(), self.shaper.as_deref()) };
+                    let (grip, handle, body) = s.hit_sel(r, cursor, ctrl, text, shaper);
                     if let Some(h) = handle {
-                        handle_icon(s.layer.as_ref().and_then(|l| l.selected()), h)
+                        if matches!(s.layer.as_ref().and_then(|l| l.selected()), Some(Annot::Arrow { .. })) {
+                            CursorIcon::Crosshair
+                        } else {
+                            match h {
+                                0 | 4 => CursorIcon::NwseResize,
+                                2 | 6 => CursorIcon::NeswResize,
+                                1 | 5 => CursorIcon::NsResize,
+                                _ => CursorIcon::EwResize,
+                            }
+                        }
                     } else if let Some(g) = grip.filter(|g| !g.is_move()) {
                         g.icon()
                     } else if body {
@@ -2056,9 +1843,8 @@ impl App {
             NewSel,
             Grab(Grip),
         }
-        let cursor = self.cursor;
-        let ctrl = self.mods.control_key();
         let (text, shaper) = (self.text.as_deref(), self.shaper.as_deref());
+        let (cursor, ctrl) = (self.cursor, self.mods.control_key());
         let action = {
             let Some(s) = self.session.as_mut() else {
                 return;
@@ -2079,21 +1865,15 @@ impl App {
                         Some(Some((i, item))) => Action::Item(i, item),
                         Some(None) => Action::Swallow,
                         None => {
-                            let grip = hit_grip(r, cursor, 6.0 * s.scale, s.tool.is_none());
-                            let (handle, body) = if ctrl { (None, false) } else { s.pick(s.clamp_to_layer(cursor), text, shaper) };
-                            if handle.is_some() {
-                                Action::Edit(handle)
-                            } else if let Some(g) = grip.filter(|g| !g.is_move()) {
-                                Action::Grab(g)
-                            } else if body {
-                                Action::Edit(None)
-                            } else {
-                                match grip {
-                                    Some(g) if g.is_move() && dbl => Action::Copy,
-                                    Some(g) => Action::Grab(g),
-                                    None if s.tool.is_some() => Action::Annot,
-                                    None => Action::NewSel,
-                                }
+                            let (grip, handle, body) = s.hit_sel(r, cursor, ctrl, text, shaper);
+                            match (handle, grip, body) {
+                                (Some(_), _, _) => Action::Edit(handle),
+                                (_, Some(g), _) if !g.is_move() => Action::Grab(g),
+                                (_, _, true) => Action::Edit(None),
+                                (_, Some(g), _) if g.is_move() && dbl => Action::Copy,
+                                (_, Some(g), _) => Action::Grab(g),
+                                _ if s.tool.is_some() => Action::Annot,
+                                _ => Action::NewSel,
                             }
                         }
                     }
@@ -2107,9 +1887,7 @@ impl App {
                     s.slider_drag = Some(i);
                     s.apply_slider(i, cursor.0);
                 }
-                self.rerender_ui();
-                self.resize_live_text();
-                self.restyle_selected();
+                self.sync_stroke_size();
             }
             Action::Item(i, _) => {
                 if let Some(t) = self.session.as_mut().and_then(|s| s.tb.as_mut()) {
@@ -2123,11 +1901,11 @@ impl App {
                 let Some(p) = self.frame_cursor() else { return };
                 if handle.is_none() {
                     let reach = PICK_REACH * self.session.as_ref().map_or(1.0, |s| s.scale);
-                    self.layer_op(LayerOp::SelectAt(p, reach));
+                    self.layer_do(|l, cx| l.select_at(p, reach, cx).unwrap_or([0; 4]));
                 }
                 let orig = self.session.as_ref().and_then(|s| s.layer.as_ref()).and_then(|l| l.selected().cloned());
                 let Some(orig) = orig else { return };
-                let grab = handle.and_then(|h| self.layer_query(|_, cx| orig.handles(cx).get(h).map(|c| (c.0 - p.0, c.1 - p.1)))).flatten().unwrap_or((0.0, 0.0));
+                let grab = handle.and_then(|h| self.layer_query(|_, cx| orig.handles(cx).nth(h).map(|c| (c.0 - p.0, c.1 - p.1)))).flatten().unwrap_or((0.0, 0.0));
                 let Some(s) = self.session.as_mut() else {
                     return;
                 };
@@ -2143,7 +1921,7 @@ impl App {
             Action::Copy => self.copy_selection(),
             Action::Grab(grip) => {
                 self.finish_text();
-                self.layer_op(LayerOp::Deselect);
+                self.layer_do(Layer::deselect);
                 if let Some(s) = self.session.as_mut()
                     && let Sel::Done(r) = s.sel
                 {
@@ -2153,7 +1931,7 @@ impl App {
             }
             Action::NewSel => {
                 self.finish_text();
-                self.layer_op(LayerOp::Deselect);
+                self.layer_do(Layer::deselect);
                 self.clear_selection();
                 if let Some(s) = self.session.as_mut() {
                     s.press_hover = s.hover;
@@ -2184,19 +1962,9 @@ impl App {
         if self.session.as_mut().is_some_and(|s| s.slider_drag.take().is_some()) {
             return;
         }
-        enum Kind {
-            Sel,
-            Annot,
-            Edit,
-            Adjust,
-            Nothing,
-        }
-        let kind = match self.session.as_ref() {
-            Some(s) if s.adjust.is_some() => Kind::Adjust,
-            Some(s) if s.edit.is_some() => Kind::Edit,
-            Some(s) if matches!(s.sel, Sel::Dragging { .. }) => Kind::Sel,
-            Some(s) if s.dragging => Kind::Annot,
-            _ => Kind::Nothing,
+        let (adjust, edit, dragging_sel, annot) = match self.session.as_ref() {
+            Some(s) => (s.adjust.is_some(), s.edit.is_some(), matches!(s.sel, Sel::Dragging { .. }), s.dragging),
+            None => return,
         };
         if let Some(s) = self.session.as_mut()
             && let Sel::Dragging { from, to } = s.sel
@@ -2205,26 +1973,55 @@ impl App {
         {
             s.sel = Sel::Dragging { from: (r[0], r[1]), to: (r[2], r[3]) };
         }
-        match kind {
-            Kind::Sel => self.finalize_selection(),
-            Kind::Annot => self.finish_annot(),
-            Kind::Edit => self.finish_edit(),
-            Kind::Adjust => self.finish_adjust(),
-            Kind::Nothing => {}
+        if adjust {
+            if let (Some(s), Some(_)) = (self.session.as_mut(), self.gfx.as_ref())
+                && s.adjust.take().is_some()
+                && matches!(s.sel, Sel::Done(_))
+            {
+                if s.tb.is_none() {
+                    self.place_toolbar();
+                }
+                self.request_redraw();
+            }
+        } else if edit {
+            self.finish_edit();
+        } else if dragging_sel {
+            self.finalize_selection();
+        } else if annot {
+            if let Some(s) = self.session.as_mut() {
+                s.dragging = false;
+                if s.tool != Some(Tool::Eraser) {
+                    let live = s.layer.as_ref().and_then(|l| l.live.clone());
+                    match live {
+                        Some(a) if !a.is_tiny() => self.layer_do(|l, cx| l.commit(a, cx)),
+                        _ => self.layer_do(|l, cx| l.set_live(None, cx)),
+                    }
+                }
+            }
+            self.rerender_ui();
         }
     }
 
     fn on_key(&mut self, ev: &KeyEvent) {
-        if !matches!(&ev.logical_key, Key::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::AltGraph | NamedKey::Super | NamedKey::Meta)) {
+        use NamedKey::*;
+        if !matches!(&ev.logical_key, Key::Named(Shift | Control | Alt | AltGraph | Super | Meta)) {
             self.finish_edit();
         }
         let editing = self.session.as_ref().is_some_and(|s| s.editing);
         let ctrl = self.mods.control_key();
         if editing && !ctrl {
             match &ev.logical_key {
-                Key::Named(NamedKey::Escape) => self.cancel_text(),
-                Key::Named(NamedKey::Enter) => self.finish_text(),
-                Key::Named(NamedKey::Backspace) => self.backspace_text(),
+                Key::Named(Escape) => self.cancel_text(),
+                Key::Named(Enter) => self.finish_text(),
+                Key::Named(Backspace) => {
+                    if let Some(t) = self.session.as_mut().and_then(|s| s.layer.as_mut()).and_then(|l| l.live_text_mut()) {
+                        if let Some((i, _)) = t.grapheme_indices(true).next_back() {
+                            t.truncate(i);
+                        }
+                        self.layer_do(Layer::refresh);
+                        self.update_ime_area();
+                    }
+                }
                 _ => {}
             }
             return;
@@ -2232,7 +2029,7 @@ impl App {
         let choosing = self.session.as_ref().is_some_and(|s| matches!(s.sel, Sel::None | Sel::Dragging { .. }));
         if choosing && !ctrl {
             match &ev.logical_key {
-                Key::Named(NamedKey::Shift) if !ev.repeat => {
+                Key::Named(Shift) if !ev.repeat => {
                     if let Some(s) = self.session.as_mut() {
                         s.hex_mode = !s.hex_mode;
                     }
@@ -2240,30 +2037,32 @@ impl App {
                     return;
                 }
                 _ if shortcut_letter(&ev.logical_key, &ev.physical_key) == Some('c') => {
-                    self.copy_color();
+                    if let Some(s) = self.session.as_mut() {
+                        let (rgb, _) = s.cursor_rgb(self.cursor);
+                        let text = loupe::color_text(rgb, s.hex_mode);
+                        match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                            Ok(()) => s.color_copied = true,
+                            Err(_) => beep(),
+                        }
+                        self.request_redraw();
+                    }
                     return;
                 }
                 _ => {}
             }
         }
         match &ev.logical_key {
-            Key::Named(NamedKey::Escape) => self.end_capture(),
-            Key::Named(NamedKey::Enter) => self.copy_selection(),
-            Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
-                self.layer_op(LayerOp::Delete);
+            Key::Named(Escape) => self.end_capture(),
+            Key::Named(Enter) => self.copy_selection(),
+            Key::Named(Delete | Backspace) => {
+                self.layer_do(|l, cx| l.delete_selected(cx).unwrap_or([0; 4]));
                 self.rerender_ui();
             }
             _ if ctrl => match shortcut_letter(&ev.logical_key, &ev.physical_key) {
                 Some('c') => self.copy_selection(),
                 Some('s') => self.save_selection(),
-                Some('z') => {
-                    if self.mods.shift_key() {
-                        self.on_item(Item::Redo);
-                    } else {
-                        self.on_item(Item::Undo);
-                    }
-                }
-                Some('y') => self.on_item(Item::Redo),
+                Some('z') if !self.mods.shift_key() => self.on_item(Item::Undo),
+                Some('z' | 'y') => self.on_item(Item::Redo),
                 Some('t') => self.on_item(Item::Pin),
                 _ => {}
             },
@@ -2272,70 +2071,56 @@ impl App {
     }
 }
 
-static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 const TRAY_CHECKS: [Duration; 4] = [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60)];
 
 impl App {
-    fn check_tray(&mut self) -> Option<Instant> {
-        use windows::{
-            Win32::{
-                Foundation::{HWND, LPARAM, WPARAM},
-                UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW},
-            },
-            core::w,
-        };
-        let (at, n) = self.tray_check?;
-        if Instant::now() < at {
-            return Some(at);
-        }
-        self.tray_check = None;
-        let tray = self._tray.as_ref().filter(|t| t.rect().is_none())?;
-        unsafe {
-            let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
-            let _ = PostMessageW(Some(HWND(tray.window_handle())), msg, WPARAM(0), LPARAM(0));
-        }
-        let next = (Instant::now() + *TRAY_CHECKS.get(n + 1)?, n + 1);
-        self.tray_check = Some(next);
-        Some(next.0)
+    fn abort_capture_gpu(&mut self) {
+        self.gfx_deadline = Some(self.capture_warmup.idle_deadline(Instant::now()));
+        beep();
+    }
+
+    fn refresh_style(&mut self) {
+        self.restyle_selected();
+        self.layer_do(Layer::refresh);
+        self.rerender_ui();
+    }
+
+    fn history_op(&mut self, op: fn(&mut Layer, &Ctx) -> Region) {
+        self.finish_text();
+        self.layer_do(op);
+        self.sync_tool_to_selection();
+        self.rerender_ui();
     }
 }
 
-fn record_failed(why: &str, hold: Option<SaveDone>) {
+fn record_failed(why: &str, hold: Option<DropEvent>) {
     beep();
-    if let Some(text) = record_failure_text(why) {
-        std::thread::spawn(move || {
-            convert::message_box(&text);
-            drop(hold);
-        });
-    }
+    let text = if why.contains("Media Foundation is not available") {
+        format!("Snipping can't record MP4 video.\n\n{}\n\nChoose GIF or WebP in the recording bar instead.", why.trim_start_matches("MP4: "))
+    } else if why == record::NOTHING_RECORDED {
+        return;
+    } else {
+        format!("Snipping couldn't record the screen, and nothing was saved.\n\n{}", sentence(why))
+    };
+    std::thread::spawn(move || {
+        convert::message_box(&text);
+        drop(hold);
+    });
 }
 
-fn record_failure_text(why: &str) -> Option<String> {
-    if why.contains("Media Foundation is not available") {
-        return Some(format!("Snipping can't record MP4 video.\n\n{}\n\nChoose GIF or WebP in the recording bar instead.", why.trim_start_matches("MP4: ")));
-    }
-    if why == record::NOTHING_RECORDED {
-        return None;
-    }
-    Some(format!("Snipping couldn't record the screen, and nothing was saved.\n\n{}", sentence(why)))
-}
-
-fn too_small_text(why: &str) -> String {
-    format!("This region is too small to record as MP4.\n\n{}", sentence(why))
-}
-
-struct OneNotice(&'static std::sync::atomic::AtomicBool);
+struct OneNotice(&'static AtomicBool);
 
 impl OneNotice {
-    fn take(up: &'static std::sync::atomic::AtomicBool) -> Option<OneNotice> {
-        (!up.swap(true, std::sync::atomic::Ordering::AcqRel)).then(|| OneNotice(up))
+    fn take(up: &'static AtomicBool) -> Option<OneNotice> {
+        (!up.swap(true, AcqRel)).then(|| OneNotice(up))
     }
 }
 
 impl Drop for OneNotice {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
+        self.0.store(false, Release);
     }
 }
 
@@ -2361,54 +2146,34 @@ struct Unsaved {
 
 static UNSAVED: Mutex<Vec<Weak<Unsaved>>> = Mutex::new(Vec::new());
 
-static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+static RECORDING: AtomicBool = AtomicBool::new(false);
 
 impl Unsaved {
     fn new(tmp: PathBuf, stem: String, save_dir: PathBuf) -> Arc<Unsaved> {
         let u = Arc::new(Unsaved { file: Mutex::new(Some(tmp)), stem, save_dir, dialog: dialogs::new_token() });
-        let mut all = locked(&UNSAVED);
+        let mut all = crate::par::lock(&UNSAVED);
         all.retain(|w| w.strong_count() > 0);
         all.push(Arc::downgrade(&u));
         u
     }
-
-    fn waiting(&self) -> bool {
-        match self.file.try_lock() {
-            Ok(f) => f.is_some(),
-            Err(std::sync::TryLockError::WouldBlock) => true,
-            Err(std::sync::TryLockError::Poisoned(f)) => f.into_inner().is_some(),
-        }
-    }
-
-    fn save_now(&self) {
-        let mut file = match self.file.try_lock() {
-            Ok(f) => f,
-            Err(std::sync::TryLockError::WouldBlock) => return,
-            Err(std::sync::TryLockError::Poisoned(f)) => f.into_inner(),
-        };
-        let Some(tmp) = file.take() else { return };
-        dialogs::close_dialog(self.dialog);
-        let ext = record::ext_of(&tmp);
-        let dest = record::claim_name(&self.save_dir, &self.stem, ext).map_err(|e| e.to_string());
-        let _ = store_recording(&tmp, dest, &self.stem, ext, true);
-    }
 }
 
 fn unsaved() -> Vec<Arc<Unsaved>> {
-    locked(&UNSAVED).iter().filter_map(Weak::upgrade).collect()
-}
-
-fn recordings_unsaved() -> bool {
-    RECORDING.load(std::sync::atomic::Ordering::Acquire) || unsaved().iter().any(|u| u.waiting())
+    crate::par::lock(&UNSAVED).iter().filter_map(Weak::upgrade).collect()
 }
 
 fn save_waiting() {
     for u in unsaved() {
-        u.save_now();
+        let mut file = match u.file.try_lock() {
+            Ok(f) => f,
+            Err(std::sync::TryLockError::WouldBlock) => continue,
+            Err(std::sync::TryLockError::Poisoned(f)) => f.into_inner(),
+        };
+        let Some(tmp) = file.take() else { continue };
+        dialogs::close_dialog(u.dialog);
+        let ext = record::ext_of(&tmp);
+        let dest = record::SaveDestination::automatic(&u.save_dir, &u.stem, ext).map_err(|e| e.to_string());
+        let _ = store_recording(&tmp, dest, &u.stem, ext, true);
     }
 }
 
@@ -2418,18 +2183,18 @@ fn recover_recordings(kept: Vec<PathBuf>, save_dir: &Path, template: &str) {
         let ext = record::ext_of(&rec);
         let at = std::fs::metadata(&rec).ok().and_then(|m| config::stamp_at(m.last_write_time())).unwrap_or_else(config::now_stamp);
         let stem = config::expand_name(template, &at);
-        let _ = store_recording(&rec, record::claim_name(save_dir, &stem, ext).map_err(|e| e.to_string()), &stem, ext, true);
+        let _ = store_recording(&rec, record::SaveDestination::automatic(save_dir, &stem, ext).map_err(|e| e.to_string()), &stem, ext, true);
     }
 }
 
-fn store_recording(tmp: &Path, dest: Result<PathBuf, String>, stem: &str, ext: &str, quiet: bool) -> Option<String> {
+fn store_recording(tmp: &Path, dest: Result<record::SaveDestination, String>, stem: &str, ext: &str, quiet: bool) -> Option<String> {
     let mut rec = tmp.to_path_buf();
-    let moved = dest.and_then(|p| record::move_file(&mut rec, &p).map_err(|e| format!("{}: {e}", p.display())));
+    let moved = dest.and_then(|p| record::move_file(&mut rec, &p).map_err(|e| format!("{}: {e}", p.path().display())));
     let Err(_) = moved else { return None };
     if !quiet && !session::ending() {
         beep();
     }
-    Some(match record::claim_name(&config::default_save_dir(), stem, ext).and_then(|p| record::move_file(&mut rec, &p).map(|()| p)) {
+    Some(match record::SaveDestination::automatic(&config::default_save_dir(), stem, ext).and_then(|p| record::move_file(&mut rec, &p)) {
         Ok(p) => {
             format!("Snipping couldn't save the recording where you asked.\n\nIt was saved here instead:\n\n{}", p.display())
         }
@@ -2477,7 +2242,7 @@ impl ApplicationHandler<UserEvent> for App {
             Err(_) => return el.exit(),
         };
         set_window_class_icon(&window);
-        disable_window_transitions(&window);
+        settings::set_dwm_attr(&window, DWMWA_TRANSITIONS_FORCEDISABLED, &1i32);
         self.window = Some(window);
 
         let failed = match GlobalHotKeyManager::new() {
@@ -2494,52 +2259,45 @@ impl ApplicationHandler<UserEvent> for App {
             Err(_) => Vec::new(),
         };
 
-        for (id, action) in [
-            ("tray.capture", MenuAction::Capture),
-            ("tray.record", MenuAction::Record),
-            ("tray.settings", MenuAction::Settings),
-            ("tray.convert", MenuAction::Convert),
-            ("tray.hide_pins", MenuAction::ToggleHidePins),
-            ("tray.destroy_pins", MenuAction::DestroyAllPins),
-            ("tray.quit", MenuAction::Quit),
-        ] {
+        use MenuAction::*;
+        for (id, action) in [("tray.capture", Capture), ("tray.record", Record), ("tray.settings", Settings), ("tray.convert", Convert), ("tray.hide_pins", ToggleHidePins), ("tray.destroy_pins", DestroyAllPins), ("tray.quit", Quit)] {
             self.menu_actions.insert(MenuId::new(id), action);
         }
         let proxy = self.proxy.clone();
-        let double_click = std::sync::atomic::AtomicBool::new(false);
-        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-            use std::sync::atomic::Ordering::Relaxed;
-            match e {
-                TrayIconEvent::Click { button, button_state: MouseButtonState::Up, position, .. } => {
-                    if matches!(button, TrayButton::Left) && double_click.swap(false, Relaxed) {
-                        return;
-                    }
-                    let _ = match button {
-                        TrayButton::Left => proxy.send_event(UserEvent::Capture),
-                        TrayButton::Right => proxy.send_event(UserEvent::TrayMenu(position.x as i32, position.y as i32)),
-                        _ => Ok(()),
-                    };
+        let double_click = AtomicBool::new(false);
+        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| match e {
+            TrayIconEvent::Click { button: TrayButton::Left, button_state: MouseButtonState::Up, .. } => {
+                if !double_click.swap(false, Relaxed) {
+                    let _ = proxy.send_event(UserEvent::Capture);
                 }
-                TrayIconEvent::DoubleClick { button: TrayButton::Left, .. } => double_click.store(true, Relaxed),
-                TrayIconEvent::Move { .. } => {
-                    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::KillTimer};
-                    let hwnd = TRAY_HWND.load(Relaxed);
-                    if hwnd != 0 {
-                        let _ = unsafe { KillTimer(Some(HWND(hwnd as *mut std::ffi::c_void)), 6007) };
-                    }
-                }
-                _ => {}
             }
+            TrayIconEvent::Click { button: TrayButton::Right, button_state: MouseButtonState::Up, position, .. } => {
+                let _ = proxy.send_event(UserEvent::TrayMenu(position.x as i32, position.y as i32));
+            }
+            TrayIconEvent::DoubleClick { button: TrayButton::Left, .. } => double_click.store(true, Relaxed),
+            TrayIconEvent::Move { .. } => {
+                let hwnd = TRAY_HWND.load(Relaxed);
+                if hwnd != 0 {
+                    let _ = unsafe { KillTimer(Some(HWND(hwnd as *mut c_void)), 6007) };
+                }
+            }
+            _ => {}
         }));
-        if let Ok(t) = TrayIconBuilder::new().with_tooltip("Snipping").with_icon(tray_icon_image()).build() {
-            TRAY_HWND.store(t.window_handle() as isize, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(t) = TrayIconBuilder::new().with_tooltip("Snipping").with_icon(Icon::from_rgba(icon::render_rgba(32), 32, 32).expect("valid icon")).build() {
+            TRAY_HWND.store(t.window_handle() as isize, Relaxed);
             self.tray_check = Some((Instant::now() + TRAY_CHECKS[0], 0));
             self._tray = Some(t);
         }
 
         self.text = Text::load();
         self.ui_bold = Text::load_semibold();
-        self.warn_hotkey_conflicts(el, &failed);
+        if !failed.is_empty() {
+            self.open_settings(el, settings::HOTKEYS_TAB);
+            if let Some(s) = self.settings.as_mut() {
+                s.set_tab(settings::HOTKEYS_TAB);
+            }
+            self.warn_list(&failed);
+        }
 
         self.convert_from_args(el);
 
@@ -2548,10 +2306,14 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-        if !self.quitting && self.session.is_none() && (self.capture_warmup.take_startup() || self.capture_warmup.take_retry(Instant::now())) {
+        let now = Instant::now();
+        if !self.quitting
+            && self.session.is_none()
+            && (std::mem::take(&mut self.capture_warmup.startup_pending) || self.capture_warmup.retry_at.take_if(|&mut at| now >= at).is_some())
+        {
             self.warm_up_gpu();
         }
-        RECORDING.store(self.recorder.is_some() || !self.finishing.is_empty(), std::sync::atomic::Ordering::Release);
+        RECORDING.store(self.recorder.is_some() || !self.finishing.is_empty(), Release);
         self.flush_pins(el);
         if std::mem::take(&mut self.release_after_pins) && self.session.is_none() {
             self.release_gpu();
@@ -2574,12 +2336,27 @@ impl ApplicationHandler<UserEvent> for App {
                 wake = Some(wake.map_or(at, |w| w.min(at)));
             }
         }
-        if !self.quitting && self.session.is_none() && let Some(at) = self.capture_warmup.retry_pending() {
+        if !self.quitting && self.session.is_none() && let Some(at) = self.capture_warmup.retry_at {
             wake = Some(wake.map_or(at, |w| w.min(at)));
         }
         let due = self.settings.as_mut().map(|s| [s.message_fades_at(), s.marquee_wake(), s.frame_wake()]).unwrap_or_default();
         let convert_due = self.convert.as_mut().and_then(|c| c.frame_wake());
-        for at in due.into_iter().flatten().chain(convert_due).chain(self.check_tray()) {
+        let tray_wake = (|| {
+            let (at, n) = self.tray_check?;
+            if Instant::now() < at {
+                return Some(at);
+            }
+            self.tray_check = None;
+            let tray = self._tray.as_ref().filter(|t| t.rect().is_none())?;
+            unsafe {
+                let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+                let _ = PostMessageW(Some(HWND(tray.window_handle())), msg, WPARAM(0), LPARAM(0));
+            }
+            let next = (Instant::now() + *TRAY_CHECKS.get(n + 1)?, n + 1);
+            self.tray_check = Some(next);
+            Some(next.0)
+        })();
+        for at in due.into_iter().flatten().chain(convert_due).chain(tray_wake) {
             wake = Some(wake.map_or(at, |w| w.min(at)));
         }
         el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
@@ -2587,7 +2364,13 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
         let action = if let UserEvent::Menu(id) = &ev { self.menu_actions.get(id).copied() } else { None };
-        if self.quitting && asks_for_work(&ev, action) {
+        let work = match &ev {
+            UserEvent::Menu(_) => !matches!(action, Some(MenuAction::Quit)),
+            UserEvent::Capture | UserEvent::Hotkey(_) | UserEvent::TrayMenu(..) | UserEvent::ConvertRequest => true,
+            UserEvent::RecBar(e) => matches!(e, recbar::Ev::Begin | recbar::Ev::Reselect),
+            _ => false,
+        };
+        if self.quitting && work {
             return;
         }
         match ev {
@@ -2601,7 +2384,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.saving = self.saving.saturating_sub(1);
                 self.quit_if_waiting(el);
             }
-            UserEvent::SessionEnding => self.session_ending(),
+            UserEvent::SessionEnding => {
+                recbar::close();
+                self.stop_recorder(false);
+            }
             UserEvent::CloseApp if !self.quitting => self.quit(el),
             UserEvent::CloseApp => {}
             UserEvent::ShotWritten => {
@@ -2609,29 +2395,73 @@ impl ApplicationHandler<UserEvent> for App {
                 self.quit_if_waiting(el);
             }
             UserEvent::RecBar(ev) => self.on_rec_bar(ev),
-            UserEvent::Menu(id) => match self.menu_actions.get(&id).copied() {
-                Some(MenuAction::Capture) => self.begin_capture(false),
-                Some(MenuAction::Record) => self.toggle_record(),
-                Some(MenuAction::Settings) => self.open_settings(el),
-                Some(MenuAction::Convert) => self.open_convert(el, Vec::new()),
-                Some(MenuAction::ConvertPick(pick)) => self.convert_pick(pick),
-                Some(MenuAction::Pin(window, PinCmd::Convert)) => self.pin_convert(el, window),
-                Some(MenuAction::ToggleHidePins) => self.toggle_pins_visible(),
-                Some(MenuAction::DestroyAllPins) => self.destroy_all_pins(),
-                Some(MenuAction::Quit) => self.quit(el),
-                Some(MenuAction::Pin(window, cmd)) => self.pin_command(window, cmd),
-                None => {}
-            },
+            UserEvent::Menu(id) => {
+                use MenuAction::*;
+                match self.menu_actions.get(&id).copied() {
+                    Some(Capture) => self.begin_capture(false),
+                    Some(Record) => self.toggle_record(),
+                    Some(Settings) => self.open_settings(el, 0),
+                    Some(Convert) => self.open_convert(el, Vec::new()),
+                    Some(ConvertPick(pick)) => {
+                        if let Some(w) = self.convert.as_mut() {
+                            match pick {
+                                app_convert::ConvertPick::Format(k) => w.set_kind(k),
+                                app_convert::ConvertPick::Filter(f) => w.filter = f,
+                            }
+                            w.window.request_redraw();
+                        }
+                    }
+                    Some(Pin(window, PinCmd::Convert)) => {
+                        if let Some(i) = self.pins.iter().position(|p| p.id() == window) {
+                            let (w, h, px) = self.pins[i].image();
+                            self.open_convert_pixels(el, px.to_vec(), w, h);
+                        }
+                    }
+                    Some(ToggleHidePins) => self.toggle_pins_visible(),
+                    Some(DestroyAllPins) => {
+                        self.pins.clear();
+                        crate::mem::trim();
+                    }
+                    Some(Quit) => self.quit(el),
+                    Some(Pin(window, cmd)) => self.pin_command(window, cmd),
+                    None => self.privacy_pick(&id.0),
+                }
+            }
             UserEvent::Hotkey(id) => {
-                let action = Action::ALL.iter().copied().find(|a| self.hotkeys[a.index()].is_some_and(|h| h.id() == id));
-                match action {
-                    Some(Action::Snip) => self.begin_capture(false),
-                    Some(Action::SnipCopy) => self.begin_capture(true),
-                    Some(Action::Paste) => self.paste_pin(),
-                    Some(Action::TogglePins) => self.toggle_pins_visible(),
-                    Some(Action::ClickThrough) => self.toggle_pins_click_through(),
-                    Some(Action::SnipNested) => self.begin_nested_capture(),
-                    Some(Action::Record) => self.toggle_record(),
+                use Action::*;
+                match Action::ALL.iter().copied().find(|a| self.hotkeys[a.index()].is_some_and(|h| h.id() == id)) {
+                    Some(Snip) => self.begin_capture(false),
+                    Some(SnipCopy) => self.begin_capture(true),
+                    Some(Paste) => {
+                        let p = menu::cursor();
+                        let proxy = self.proxy.clone();
+                        std::thread::spawn(move || {
+                            let _ = proxy.send_event(UserEvent::PastePin(crate::app_pins::clipboard_image(), (p.x, p.y)));
+                        });
+                    }
+                    Some(TogglePins) => self.toggle_pins_visible(),
+                    Some(ClickThrough) => {
+                        self.pins_click_through = !self.pins_click_through;
+                        let on = self.pins_click_through;
+                        self.pins.iter_mut().for_each(|p| p.set_click_through(on));
+                    }
+                    Some(SnipNested) => {
+                        if self.session.is_none() {
+                            self.start_capture(false, false);
+                        } else {
+                            if picker::is_open() {
+                                picker::close(false);
+                            }
+                            menu::dismiss();
+                            self.cancel_text();
+                            let copy = self.session.as_ref().is_some_and(|s| s.copy_on_select);
+                            self.start_capture(copy, false);
+                            if let Some(p) = self.pending_save.take() {
+                                dialogs::close_dialog(p.dialog);
+                            }
+                        }
+                    }
+                    Some(Record) => self.toggle_record(),
                     None => {}
                 }
             }
@@ -2643,42 +2473,100 @@ impl ApplicationHandler<UserEvent> for App {
                 self.quit_if_waiting(el);
             }
             UserEvent::TrayMenu(x, y) => self.tray_menu(el, (x, y)),
-            UserEvent::Char(c) => self.on_char(c),
-            UserEvent::PickColor(t, c, custom, done) => self.on_pick_color(t, c, custom, done),
+            UserEvent::Char(c) => {
+                if !picker::is_open()
+                    && !self.settings_char(c)
+                    && !self.convert_char(c)
+                    && self.session.as_ref().is_some_and(|s| s.editing)
+                {
+                    self.type_text(c.encode_utf8(&mut [0; 4]));
+                }
+            }
+            UserEvent::PickColor(tool, color, custom, done) => {
+                if let Some(s) = self.session.as_mut()
+                    && let Some(st) = s.styles.get_mut(tool)
+                {
+                    st.color = color;
+                    st.custom = custom;
+                    if done {
+                        s.picking = None;
+                    }
+                    let rgb = st.rgb();
+                    if s.tool.is_some_and(|t| t.index() == tool)
+                        && let Some(l) = s.layer.as_mut()
+                    {
+                        l.set_live_color(rgb);
+                    }
+                    self.refresh_style();
+                }
+            }
             UserEvent::GpuWarmed => self.adopt_warm_gpu(false),
-            UserEvent::PinFile(window, res) => self.pin_file_done(window, res),
-            UserEvent::PastePin(image, at) => self.pasted_pin(image, at),
+            UserEvent::PinFile(window, res) => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.id() == window) {
+                    pin.replacing = false;
+                    match res {
+                        Ok(Some((rgba, w, h))) => {
+                            if !pin.set_image(rgba, w, h) {
+                                beep();
+                            }
+                        }
+                        Err(_) => beep(),
+                        Ok(None) => {}
+                    }
+                }
+            }
+            UserEvent::PastePin(Some((rgba, w, h)), at) => self.pending_pins.push(PendingPin { rgba, w, h, place: crate::pin::Place::Around(at.0, at.1) }),
+            UserEvent::PastePin(None, _) => beep(),
             UserEvent::CopyFailed(shot) => self.pending_pins.push(shot),
             UserEvent::SettingsFolder(window, hit, res) => self.settings_folder_chosen(window, hit, res),
-            UserEvent::ConvertFolder(window, res) => self.convert_folder_chosen(window, res),
-            UserEvent::ConvertFiles(window, res) => self.convert_files_chosen(window, res),
-            UserEvent::ConvertLooked(window, looked) => self.convert_files_looked(window, looked),
-            UserEvent::ConvertEstimate(round, res) => self.convert_estimate_done(round, res),
-            UserEvent::SaveReady(id) => {
-                if self.quitting || self.session.is_none() || !self.pending_save.as_ref().is_some_and(|p| p.id == id) {
-                    return;
+            UserEvent::ConvertFolder(window, res) => {
+                if let Some(w) = self.convert.as_mut().filter(|w| w.id() == window)
+                    && let Ok(Some(dir)) = res
+                {
+                    w.out_dir = Some(dir);
+                    w.window.request_redraw();
                 }
-                self.save_redraw_until = Some(Instant::now() + Duration::from_millis(300));
-                self.request_redraw();
+            }
+            UserEvent::ConvertFiles(window, res) => {
+                if self.convert.as_ref().is_some_and(|w| w.id() == window)
+                    && let Ok(Some(files)) = res
+                {
+                    self.look_up_files(window, files, false);
+                }
+            }
+            UserEvent::ConvertLooked(window, looked) => {
+                if let Some(w) = self.convert.as_mut().filter(|w| w.id() == window) {
+                    w.add_looked(looked);
+                    w.window.request_redraw();
+                    self.pump_estimate();
+                }
+            }
+            UserEvent::ConvertEstimate(round, res) => {
+                self.estimating = false;
+                if let Some(w) = self.convert.as_mut() {
+                    w.set_estimate(round, res);
+                }
+                self.pump_estimate();
+            }
+            UserEvent::SaveReady(id) => {
+                if !self.quitting && self.session.is_some() && self.pending_save.as_ref().is_some_and(|p| p.id == id) {
+                    self.pulse_save();
+                }
             }
             UserEvent::SaveChosen(id, res) => {
                 let Some(p) = self.pending_save.take_if(|p| p.id == id) else {
                     return;
                 };
                 match res {
-                    Ok(Some(mut path)) => {
-                        ensure_extension(&mut path, p.params.kind.ext());
+                    Ok(Some((path, overwrite))) => {
+                        let target = SaveTarget::chosen(path, p.params.kind.ext(), overwrite);
                         self.end_capture();
-                        self.write_shot(SaveTarget::File(path), p.params, p.w, p.h, p.px);
+                        self.write_shot(target, p.params, p.w, p.h, p.px);
                     }
                     Ok(None) => {
                         drop(p);
                         self.take_foreground();
-                        let now = Instant::now();
-                        if self.save_redraw_until.is_none_or(|until| now >= until) {
-                            self.save_redraw_until = Some(now + Duration::from_millis(300));
-                        }
-                        self.request_redraw();
+                        self.pulse_save();
                     }
                     Err(e) => {
                         self.take_foreground();
@@ -2704,36 +2592,25 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match ev {
             WindowEvent::CloseRequested => self.end_capture(),
-            WindowEvent::Resized(size) => {
-                if self.session.is_some() {
-                    if let Some(g) = &mut self.gfx {
-                        g.resize(size.width, size.height);
-                    }
-                    self.enforce_overlay_geometry();
-                }
+            WindowEvent::Resized(sz) if self.session.is_some() => {
+                if let Some(g) = &mut self.gfx { g.resize(sz.width, sz.height); }
+                self.enforce_overlay_geometry();
             }
-            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                if self.session.is_some() {
-                    self.enforce_overlay_geometry();
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                if self.session.is_some() {
-                    self.redraw();
-                }
-            }
-            WindowEvent::Focused(true) => {
-                if self.session.is_some() {
-                    if self.pending_save.is_some() {
-                        self.save_redraw_until = Some(Instant::now() + Duration::from_millis(300));
-                    }
-                    self.request_redraw();
-                }
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } if self.session.is_some() => self.enforce_overlay_geometry(),
+            WindowEvent::RedrawRequested if self.session.is_some() => self.redraw(),
+            WindowEvent::Focused(true) if self.session.is_some() => {
+                if self.pending_save.is_some() { self.pulse_save() } else { self.request_redraw() }
             }
             WindowEvent::CursorLeft { .. } => self.settle_toolbar(),
             WindowEvent::Focused(false) => {
                 self.settle_toolbar();
-                if self.session.is_some() && self.pending_save.is_none() && !foreground_is_ours() {
+                let fg = unsafe { GetForegroundWindow() };
+                let ours = !fg.is_invalid() && unsafe {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(fg, Some(&mut pid));
+                    pid == GetCurrentProcessId()
+                };
+                if self.session.is_some() && self.pending_save.is_none() && !ours {
                     self.end_capture();
                 }
             }
@@ -2751,19 +2628,14 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
-                };
+                let dy = match delta { MouseScrollDelta::LineDelta(_, y) => y, MouseScrollDelta::PixelDelta(p) => p.y as f32 };
                 if let Some(s) = self.session.as_mut()
                     && let (Some(t), true) = (s.tool, dy != 0.0 && s.edit.is_none())
                 {
                     let st = &mut s.styles[t.index()];
                     if st.uses_size(t) {
                         st.width = (st.width as i32 + dy.signum() as i32).clamp(1, 12) as u32;
-                        self.rerender_ui();
-                        self.resize_live_text();
-                        self.restyle_selected();
+                        self.sync_stroke_size();
                     }
                 }
             }
@@ -2781,10 +2653,15 @@ impl ApplicationHandler<UserEvent> for App {
                 _ => {}
             },
             WindowEvent::Ime(Ime::Commit(s)) => self.type_text(&s),
-            WindowEvent::Ime(Ime::Preedit(s, _)) => self.preedit_text(s),
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                self.on_key(&event);
+            WindowEvent::Ime(Ime::Preedit(s, _)) => {
+                if self.session.as_ref().is_some_and(|s| s.editing) {
+                    if let Some(l) = self.session.as_mut().and_then(|s| s.layer.as_mut()) {
+                        l.set_live_preedit(s);
+                    }
+                    self.layer_do(Layer::refresh);
+                }
             }
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => self.on_key(&event),
             _ => {}
         }
     }
@@ -2792,44 +2669,45 @@ impl ApplicationHandler<UserEvent> for App {
 
 pub(crate) enum SaveTarget {
     Folder { dir: PathBuf, stem: String },
-    File(PathBuf),
+    File { path: PathBuf, overwrite: bool },
 }
 
-fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    use std::io::{Error, ErrorKind};
-    if !dir.is_absolute() {
-        return Err(Error::new(ErrorKind::InvalidInput, "save folder must be an absolute path"));
+impl SaveTarget {
+    pub(crate) fn chosen(mut path: PathBuf, ext: &str, overwrite: bool) -> Self {
+        let overwrite = if matches_extension(&path, ext) {
+            overwrite
+        } else {
+            path.as_mut_os_string().push(format!(".{ext}"));
+            false
+        };
+        Self::File { path, overwrite }
     }
-    std::fs::create_dir_all(dir)?;
-    let part = convert::write_part(&dir.join(format!("{stem}.{ext}")), bytes, None)?;
-    for n in 0..10_000u32 {
-        let name = if n == 0 { format!("{stem}.{ext}") } else { format!("{stem}_{n}.{ext}") };
-        let path = dir.join(name);
-        match convert::rename_new(&part, &path) {
-            Ok(()) => return Ok(path),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                let _ = std::fs::remove_file(&part);
-                return Err(e);
-            }
+
+    fn png_fallback(&mut self) {
+        if let Self::File { path, overwrite } = self {
+            path.set_extension("png");
+            *overwrite = false;
         }
     }
-    let _ = std::fs::remove_file(&part);
-    Err(Error::other("no free file name"))
+
+    pub(crate) fn write(&self, ext: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        match self {
+            Self::Folder { dir, stem } => write_unique(&convert::prepare_output_path(dir, stem, ext)?, bytes),
+            Self::File { path, overwrite: true } => convert::write_atomic(path, bytes).map(|()| path.clone()),
+            Self::File { path, overwrite: false } => write_unique(path, bytes),
+        }
+    }
 }
 
-fn disable_window_transitions(window: &Window) {
-    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
-    if let Some(hwnd) = hwnd_of(window) {
-        let on: i32 = 1;
-        unsafe {
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &on as *const i32 as *const std::ffi::c_void, size_of::<i32>() as u32);
-        }
+fn write_unique(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    if path.file_stem().is_none() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "save path has no file name"));
     }
+    let part = convert::write_part(path, bytes, None)?;
+    convert::clean_part_on_error(&part, convert::rename_unique(&part, path))
 }
 
 fn place_overlay(window: &Window, frame: &capture::Frame) {
-    use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SetWindowPos};
     if let Some(hwnd) = hwnd_of(window) {
         unsafe {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), frame.x, frame.y, frame.w as i32, frame.h as i32, SWP_NOACTIVATE);
@@ -2840,28 +2718,20 @@ fn place_overlay(window: &Window, frame: &capture::Frame) {
     }
 }
 
-fn hwnd_of(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+fn hwnd_of(window: &Window) -> Option<HWND> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Win32(h) => Some(windows::Win32::Foundation::HWND(h.hwnd.get() as *mut std::ffi::c_void)),
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut c_void)),
         _ => None,
     }
 }
 
-fn app_window_attributes() -> winit::window::WindowAttributes {
+pub(crate) fn app_window_attributes() -> winit::window::WindowAttributes {
     let icon = winit::window::Icon::from_rgba(icon::render_rgba(64), 64, 64).expect("valid icon");
     Window::default_attributes().with_window_icon(Some(icon.clone())).with_taskbar_icon(Some(icon))
 }
 
 fn set_window_class_icon(window: &Window) {
-    use windows::{
-        Win32::{
-            Foundation::HINSTANCE,
-            System::LibraryLoader::GetModuleHandleW,
-            UI::WindowsAndMessaging::{GCLP_HICON, GCLP_HICONSM, LoadIconW, SetClassLongPtrW},
-        },
-        core::PCWSTR,
-    };
     let Some(hwnd) = hwnd_of(window) else { return };
     let _ = window_identity::attach(hwnd);
     unsafe {
@@ -2876,55 +2746,11 @@ fn set_window_class_icon(window: &Window) {
     }
 }
 
-fn init_taskbar() {
-    if !shell_pkg::has_identity() {
-        unsafe {
-            let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::w!("Snipping.Desktop"));
-        }
-        register_app_user_model_id();
-    }
-}
-
-fn register_app_user_model_id() {
-    use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
-    };
-    use windows::core::{PCWSTR, w};
-    let Ok(exe) = std::env::current_exe() else { return };
-    let path = wide(r"Software\Classes\AppUserModelId\Snipping.Desktop");
-    let mut key = HKEY::default();
-    let created = unsafe {
-        RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None)
-    }
-    .ok();
-    if created.is_err() {
-        return;
-    }
-    let set = |name: PCWSTR, value: &str| -> windows::core::Result<()> {
-        let bytes: Vec<u8> = wide(value).iter().flat_map(|unit| unit.to_le_bytes()).collect();
-        unsafe { RegSetValueExW(key, name, None, REG_SZ, Some(&bytes)) }.ok()
-    };
-    let _ = set(w!("DisplayName"), "Snipping");
-    let _ = set(w!("IconUri"), &exe.display().to_string());
-    unsafe {
-        let _ = RegCloseKey(key);
-    }
-}
-
-fn tray_icon_image() -> Icon {
-    Icon::from_rgba(icon::render_rgba(32), 32, 32).expect("valid icon")
-}
-
-pub(crate) fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
 fn beep() {
-    use windows::Win32::{
-        Foundation::POINT,
-        System::Diagnostics::Debug::MessageBeep,
-        UI::WindowsAndMessaging::{GetCursorPos, MB_ICONHAND},
-    };
     let mut at = POINT::default();
     if unsafe { GetCursorPos(&mut at) }.is_err() {
         return;
@@ -2934,139 +2760,21 @@ fn beep() {
     }
 }
 
-fn initial_styles(cfg: &config::Config) -> [Style; 9] {
-    let mut styles = [Style::default(); 9];
-    if cfg.remember_colors {
-        for ((st, v), o) in styles.iter_mut().zip(&cfg.colors).zip(&cfg.options) {
-            if let Some((color, custom)) = config::parse_color(v) {
-                st.color = color;
-                st.custom = custom;
-            }
-            config::apply_options(o, st);
-        }
-    }
-    styles
-}
-
 pub(crate) fn is_foreground(window: &Window) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     hwnd_of(window).is_some_and(|h| unsafe { GetForegroundWindow() } == h)
 }
 
-fn foreground_is_ours() -> bool {
-    use windows::Win32::{
-        System::Threading::GetCurrentProcessId,
-        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
-    };
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() {
-            return false;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(fg, Some(&mut pid));
-        pid == GetCurrentProcessId()
-    }
-}
-
-fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
-    use image::{
-        ExtendedColorType, ImageEncoder,
-        codecs::png::{CompressionType, FilterType, PngEncoder},
-    };
-    let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
-    for p in rgba.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&p[..3]);
-    }
-    let mut out = Vec::with_capacity(rgb.len() / 2);
-    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub).write_image(&rgb, w, h, ExtendedColorType::Rgb8)?;
-    Ok(out)
-}
-
-fn ensure_extension(path: &mut std::path::PathBuf, ext: &str) {
+fn matches_extension(path: &Path, ext: &str) -> bool {
     let wanted = convert::Kind::from_extension(ext);
-    let right = |e: &std::ffi::OsStr| e.eq_ignore_ascii_case(ext) || (wanted.is_some() && e.to_str().and_then(convert::Kind::from_extension) == wanted);
-    if !path.extension().is_some_and(right) {
-        *path = convert::with_added_extension(path, ext);
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext) || (wanted.is_some() && e.to_str().and_then(convert::Kind::from_extension) == wanted))
+}
+
+pub(crate) fn append_missing_extension(path: &mut PathBuf, ext: &str) -> bool {
+    if matches_extension(path, ext) {
+        return false;
     }
-}
-
-fn write_in_background(mut target: SaveTarget, params: convert::Params, w: u32, h: u32, rgba: Vec<u8>, done: ShotDone) {
-    std::thread::spawn(move || {
-        par::lower_priority();
-        let mut ext = params.kind.ext();
-        let bytes = match convert::encode(&params, w, h, &rgba) {
-            Ok(b) => b,
-            Err(_) => {
-                beep();
-                match encode_png(w, h, &rgba) {
-                    Ok(b) => {
-                        if let SaveTarget::File(p) = &mut target {
-                            *p = convert::with_added_extension(&p.with_extension(""), "png");
-                        }
-                        ext = "png";
-                        b
-                    }
-                    Err(e) => {
-                        drop(done);
-                        convert::message_box(&format!("Snipping couldn't encode the screenshot.\n\n{e:#}\n\nThe screenshot was not saved."));
-                        return;
-                    }
-                }
-            }
-        };
-        drop(rgba);
-        let (stem, wanted, result) = match &target {
-            SaveTarget::Folder { dir, stem } => (stem.clone(), dir.display().to_string(), write_new(dir, stem, ext, &bytes)),
-            SaveTarget::File(path) => {
-                let res = convert::write_atomic(path, &bytes).map(|()| path.clone());
-                let stem = path.file_stem().map_or_else(|| "Snipping".to_string(), |s| s.to_string_lossy().into_owned());
-                (stem, path.display().to_string(), res)
-            }
-        };
-        let Err(e) = result else { return };
-        beep();
-        let fallback = config::default_save_dir();
-        let saved = if matches!(&target, SaveTarget::Folder { dir, .. } if *dir == fallback) {
-            None
-        } else {
-            write_new(&fallback, &stem, ext, &bytes).ok()
-        };
-        drop(done);
-        convert::message_box(&save_failure_text(&wanted, &e, saved.as_deref()));
-    });
-}
-
-fn asks_for_work(ev: &UserEvent, action: Option<MenuAction>) -> bool {
-    match ev {
-        UserEvent::Menu(_) => !matches!(action, Some(MenuAction::Quit)),
-        UserEvent::Capture | UserEvent::Hotkey(_) | UserEvent::TrayMenu(..) | UserEvent::ConvertRequest => true,
-        UserEvent::RecBar(e) => matches!(e, recbar::Ev::Begin | recbar::Ev::Reselect),
-        _ => false,
-    }
-}
-
-fn session_end_event(closing_app: bool) -> UserEvent {
-    if closing_app { UserEvent::CloseApp } else { UserEvent::SessionEnding }
-}
-
-fn quit_ready(recordings_done: bool, writing: u32, give_up: Option<Instant>, now: Instant) -> bool {
-    recordings_done && (writing == 0 || give_up.is_some_and(|at| now >= at))
-}
-
-fn save_failure_text(wanted: &str, error: &std::io::Error, saved_to: Option<&Path>) -> String {
-    let outcome = match saved_to {
-        Some(p) => format!("It was saved here instead:\n\n{}", p.display()),
-        None => "The screenshot was not saved.".to_string(),
-    };
-    format!("Snipping couldn't save the screenshot to {}.\n\n{error}\n\n{outcome}", short_path(wanted, 64))
-}
-
-pub(crate) fn copy_failed_text(error: &str, pinned: bool) -> String {
-    let mut reason = error.chars();
-    let reason = reason.next().map_or_else(String::new, |c| c.to_uppercase().chain(reason).collect());
-    let outcome = if pinned { "It's pinned on the screen, so you can copy or save it from there." } else { "The screenshot was not kept." };
-    format!("Snipping couldn't copy the screenshot to the clipboard.\n\n{reason}.\n\n{outcome}")
+    *path = convert::with_added_extension(path, ext);
+    true
 }
 
 fn short_path(path: &str, max: usize) -> String {
@@ -3092,43 +2800,37 @@ fn short_path(path: &str, max: usize) -> String {
 }
 
 fn forward_to_running() {
-    use windows::{
-        Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent},
-        },
-        core::w,
+    #[link(name = "user32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn GetThreadDesktop(thread: u32) -> *mut c_void;
+        fn GetUserObjectInformationW(object: *mut c_void, index: i32, info: *mut c_void, len: u32, needed: *mut u32) -> i32;
+    }
+    let mut name = [0u16; 256];
+    let mut needed = 0u32;
+    let desktop = unsafe {
+        let d = GetThreadDesktop(GetCurrentThreadId());
+        if !d.is_null() && GetUserObjectInformationW(d, 2, name.as_mut_ptr().cast(), size_of_val(&name) as u32, &mut needed) != 0 {
+            let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            String::from_utf16_lossy(&name[..len])
+        } else {
+            String::new()
+        }
     };
-    if !forwards_from(&desktop_name()) {
+    if !desktop.is_empty() && !desktop.eq_ignore_ascii_case("Default") {
         return;
     }
-    let args: Vec<String> = args_lossy().into_iter().skip(1).collect();
-    let first = args.first().map(String::as_str);
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let first = args.first().and_then(|a| a.to_str());
     let command = first.filter(|a| matches!(*a, "--settings" | "--record" | "--capture"));
     if command.is_none() && (first != Some("--convert-ui") || args.len() < 2) {
         return;
     }
-    let absolute = |a: &String| std::path::absolute(a).map_or_else(|_| a.clone(), |p| p.to_string_lossy().into_owned());
+    let absolute = |a: &OsString| app_convert::request_line(std::path::absolute(a).as_deref().map_or(a.as_os_str(), Path::as_os_str));
     let body = command.map_or_else(|| args[1..].iter().map(absolute).collect::<Vec<_>>().join("\n"), str::to_string);
-    if app_convert::queue_request(&app_convert::requests_dir(), &body).is_err() {
-        return;
-    }
-    unsafe {
-        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, w!("Local\\snipping-show-settings")) {
-            let _ = SetEvent(ev);
-            let _ = CloseHandle(ev);
-        }
-    }
+    let _ = hand_to_running(&body);
 }
 
 pub(crate) fn hand_to_running(body: &str) -> bool {
-    use windows::{
-        Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent},
-        },
-        core::w,
-    };
     let Ok(ev) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, w!("Local\\snipping-show-settings")) }) else {
         return false;
     };
@@ -3139,36 +2841,7 @@ pub(crate) fn hand_to_running(body: &str) -> bool {
     handed
 }
 
-fn forwards_from(desktop: &str) -> bool {
-    desktop.is_empty() || desktop.eq_ignore_ascii_case("Default")
-}
-
-fn desktop_name() -> String {
-    use std::ffi::c_void;
-    #[link(name = "user32", kind = "raw-dylib")]
-    unsafe extern "system" {
-        fn GetThreadDesktop(thread: u32) -> *mut c_void;
-        fn GetUserObjectInformationW(object: *mut c_void, index: i32, info: *mut c_void, len: u32, needed: *mut u32) -> i32;
-    }
-    const UOI_NAME: i32 = 2;
-    let mut name = [0u16; 256];
-    let mut needed = 0u32;
-    unsafe {
-        let desktop = GetThreadDesktop(windows::Win32::System::Threading::GetCurrentThreadId());
-        if desktop.is_null() || GetUserObjectInformationW(desktop, UOI_NAME, name.as_mut_ptr().cast(), std::mem::size_of_val(&name) as u32, &mut needed) == 0 {
-            return String::new();
-        }
-    }
-    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    String::from_utf16_lossy(&name[..len])
-}
-
 fn acquire_single_instance() -> Option<isize> {
-    use windows::Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
-        System::Threading::{CreateEventW, CreateMutexW},
-    };
-    use windows::core::w;
     unsafe {
         let mut waits = 0;
         let mutex = loop {
@@ -3179,7 +2852,17 @@ fn acquire_single_instance() -> Option<isize> {
                 break mutex;
             }
             let _ = CloseHandle(mutex);
-            if waits < 50 && wait_for_quitting(QUITTING, QUIT_MARK_WAIT_MS) {
+            let left = waits < 50
+                && OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE, false, QUITTING).is_ok_and(|mark| {
+                    let woke = WaitForSingleObject(mark, QUIT_MARK_WAIT_MS);
+                    let left = woke == WAIT_OBJECT_0 || woke == WAIT_ABANDONED;
+                    if left {
+                        let _ = ReleaseMutex(mark);
+                    }
+                    let _ = CloseHandle(mark);
+                    left
+                });
+            if left {
                 waits += 1;
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -3200,107 +2883,34 @@ fn acquire_single_instance() -> Option<isize> {
     }
 }
 
-const QUITTING: windows::core::PCWSTR = windows::core::w!("Local\\snipping-quitting");
+const QUITTING: PCWSTR = w!("Local\\snipping-quitting");
 
 const QUIT_MARK_WAIT_MS: u32 = 30_000;
 
-struct QuitMark(windows::Win32::Foundation::HANDLE);
-
-impl Drop for QuitMark {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
-fn quitting_mark(name: windows::core::PCWSTR) -> Option<QuitMark> {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
-    unsafe {
-        let mark = windows::Win32::System::Threading::CreateMutexW(None, true, name).ok()?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(mark);
-            return None;
-        }
-        Some(QuitMark(mark))
-    }
-}
-
-fn mark_quitting(name: windows::core::PCWSTR) {
-    if let Some(mark) = quitting_mark(name) {
-        std::mem::forget(mark);
-    }
-}
-
-fn wait_for_quitting(name: windows::core::PCWSTR, limit_ms: u32) -> bool {
-    use windows::Win32::{
-        Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0},
-        System::Threading::{MUTEX_MODIFY_STATE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject},
-    };
-    unsafe {
-        let Ok(mark) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE, false, name) else {
-            return false;
-        };
-        let woke = WaitForSingleObject(mark, limit_ms);
-        let left = woke == WAIT_OBJECT_0 || woke == WAIT_ABANDONED;
-        if left {
-            let _ = ReleaseMutex(mark);
-        }
-        let _ = CloseHandle(mark);
-        left
-    }
-}
-
-fn watch_for_relaunch(event: isize, proxy: EventLoopProxy<UserEvent>) {
-    use windows::Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0},
-        System::Threading::{INFINITE, WaitForSingleObject},
-    };
-    if event == 0 {
-        return;
-    }
-    std::thread::spawn(move || {
-        let ev = HANDLE(event as *mut std::ffi::c_void);
-        while unsafe { WaitForSingleObject(ev, INFINITE) } == WAIT_OBJECT_0 {
-            if proxy.send_event(UserEvent::ConvertRequest).is_err() {
-                break;
-            }
-        }
-    });
-}
-
-pub(crate) fn args_lossy() -> Vec<String> {
-    std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect()
-}
-
-fn harden_dll_search() {
-    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+fn main() -> Result<()> {
     unsafe {
         let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
-    }
-}
-
-fn keep_heap_out_of_crash_reports() {
-    use windows::Win32::System::ErrorReporting::{WER_FAULT_REPORTING_FLAG_NOHEAP, WerSetFlags};
-    unsafe {
         let _ = WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP);
     }
-}
-
-fn main() -> Result<()> {
-    harden_dll_search();
-    keep_heap_out_of_crash_reports();
     mem::init();
     std::panic::set_hook(Box::new(|_| {}));
-    if let Some(code) = convert::run_decode_helper(&std::env::args_os().collect::<Vec<_>>()) {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if let Some(code) = convert::run_decode_helper(&args) {
         std::process::exit(code);
     }
-    let args = args_lossy();
     if shell_pkg::is_server_launch(&args) {
         return shell_pkg::serve();
     }
-    init_taskbar();
+    if !shell_pkg::has_identity() {
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(w!("Snipping.Desktop"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let key = r"Software\Classes\AppUserModelId\Snipping.Desktop";
+            let _ = shell_menu::put(key, Some("DisplayName"), "Snipping");
+            let _ = shell_menu::put(key, Some("IconUri"), &exe.display().to_string());
+        }
+    }
     if let Some(code) = convert::run_cli(&args) {
         std::process::exit(code);
     }
@@ -3318,7 +2928,6 @@ fn main() -> Result<()> {
     let mut high_surrogate = 0u16;
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     builder.with_msg_hook(move |msg| {
-        use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_CHAR};
         if msg.is_null() {
             return false;
         }
@@ -3349,12 +2958,33 @@ fn main() -> Result<()> {
     });
     let event_loop = builder.build()?;
     *proxy_slot.borrow_mut() = Some(event_loop.create_proxy());
-    watch_for_relaunch(relaunch_event, event_loop.create_proxy());
+    if relaunch_event != 0 {
+        let proxy = event_loop.create_proxy();
+        std::thread::spawn(move || {
+            let ev = HANDLE(relaunch_event as *mut c_void);
+            while unsafe { WaitForSingleObject(ev, INFINITE) } == WAIT_OBJECT_0 {
+                if proxy.send_event(UserEvent::ConvertRequest).is_err() {
+                    break;
+                }
+            }
+        });
+    }
     let ending = event_loop.create_proxy();
     let end = move |closing_app: bool| {
-        let _ = ending.send_event(session_end_event(closing_app));
+        let _ = ending.send_event(if closing_app { UserEvent::CloseApp } else { UserEvent::SessionEnding });
     };
-    session::watch(recordings_unsaved, end, save_waiting);
+    session::watch(
+        || {
+            RECORDING.load(Acquire)
+                || unsaved().iter().any(|u| match u.file.try_lock() {
+                    Ok(f) => f.is_some(),
+                    Err(std::sync::TryLockError::WouldBlock) => true,
+                    Err(std::sync::TryLockError::Poisoned(f)) => f.into_inner().is_some(),
+                })
+        },
+        end,
+        save_waiting,
+    );
     event_loop.set_control_flow(ControlFlow::Wait);
     event_loop.listen_device_events(DeviceEvents::Never);
     let mut app = App {
@@ -3369,7 +2999,7 @@ fn main() -> Result<()> {
         redraw_retries: 0,
         gfx_deadline: None,
         warm: None,
-        capture_warmup: CaptureWarmup::new(),
+        capture_warmup: CaptureWarmup { startup_pending: true, first_capture_pending: true, ..Default::default() },
         suspended: Vec::new(),
         pending_pins: Vec::new(),
         release_after_pins: false,
@@ -3405,22 +3035,4 @@ fn main() -> Result<()> {
     event_loop.run_app(&mut app)?;
     menu::dismiss();
     Ok(())
-}
-
-fn toolbar_layout(scale: f32, tool: Option<Tool>, r: [f32; 4], mon: [f32; 4]) -> (Toolbar, (f32, f32)) {
-    let [mx0, my0, mx1, my1] = mon;
-    let gap = 8.0 * scale;
-    let mut tb = Toolbar::new(scale, tool, false);
-    let (total_w, total_h) = (tb.w as f32 - 2.0 * tb.margin, tb.h as f32 - 2.0 * tb.margin);
-    let x = (r[2] - tb.pill[2]).min(mx1 - total_w).max(mx0);
-    let mut y = r[3] + gap;
-    if y + total_h > my1 {
-        tb = Toolbar::new(scale, tool, true);
-        y = r[1] - gap - total_h;
-        if y < my0 {
-            y = (r[3].min(my1) - gap - total_h).max(my0);
-        }
-    }
-    let origin = (x - tb.margin, y - tb.margin);
-    (tb, origin)
 }

@@ -33,65 +33,68 @@ enum Where {
     Ends,
 }
 
-impl Where {
-    fn hits(self, low: &str, phrase: &str) -> bool {
-        match self {
-            Where::Has => low.contains(phrase),
-            Where::Starts => low.starts_with(phrase),
-            Where::Ends => low.ends_with(phrase),
-        }
-    }
-}
+use Where::*;
 
-const KNOWN: &[(Where, &str, &str)] = &[
-    (Where::Has, "it is damaged, too large, or not supported", "Snipping couldn't read this file. It may be damaged, too big, or in a format Snipping doesn't support"),
-    (Where::Ends, "is not a picture format snipping reads", "This isn't a picture format Snipping can open"),
-    (Where::Starts, "no free file name", "Snipping couldn't find a free name for the result in that folder"),
-    (Where::Has, "the image is empty", "The picture is empty"),
-    (Where::Has, "the animation is too large", "This animation is too big to convert. It has too many frames, or they are too large"),
-    (Where::Has, "the file is too large to open", "The file is too big to open"),
-    (Where::Has, "too large to open", "The picture is too big to open"),
-    (Where::Has, "size exceeds limit", "The picture is too big to open"),
-    (Where::Has, "colour profile is too large", "The picture's colour profile is too big"),
-    (Where::Has, "colour profile:", "The picture's colour profile is damaged or not supported"),
-    (Where::Has, "webp can't be larger", "A WebP can't be larger than 16384 px on a side (16383 when lossy). Try a smaller size"),
-    (Where::Has, "gif can't be larger", "A GIF can't be larger than 65535 px on a side. Try a smaller size"),
-    (Where::Has, "the result would be larger than", "The result would be too big (over 2 GB). Try a smaller size or fewer frames"),
-    (Where::Has, "is too large", "The converted picture would be too big. Try a smaller size"),
-    (Where::Has, "can't hold more than 8 bits", "This format can't hold more than 8 bits per colour"),
-    (Where::Has, "only gif and webp can hold an animation", "Only GIF and WebP can hold an animation"),
-    (Where::Has, "the animation has no frames", "The animation has no frames"),
-    (Where::Has, "can't start the decoder", "Snipping couldn't get an answer from its file reader. Try again"),
-    (Where::Has, "can't find snipping.exe", "Snipping couldn't get an answer from its file reader. Try again"),
-    (Where::Has, "no decoder output", "Snipping couldn't get an answer from its file reader. Try again"),
-    (Where::Has, "unexpected decoder answer", "Snipping couldn't get an answer from its file reader. Try again"),
-    (Where::Ends, "decoding failed (internal error)", "Snipping couldn't decode this file. It may be damaged"),
-    (Where::Ends, "(internal error)", "Something went wrong inside Snipping while converting this file"),
-    (Where::Has, "started twice", "Something went wrong inside Snipping while converting this file"),
-    (Where::Has, "rgba image", "Something went wrong inside Snipping while converting this file"),
-    (Where::Has, "frames don't match", "The animation is damaged: its frames don't match its size"),
-    (Where::Has, "failed to create whole tree", "Snipping can't create the folder for the results. Check that its drive or network location is connected"),
+const KNOWN: &[(Where, &[&str], &str)] = &[
+    (Has, &["it is damaged, too large, or not supported"], "Snipping couldn't read this file. It may be damaged, too big, or in a format Snipping doesn't support"),
+    (Ends, &["is not a picture format snipping reads"], "This isn't a picture format Snipping can open"),
+    (Starts, &["no free file name"], "Snipping couldn't find a free name for the result in that folder"),
+    (Has, &["the image is empty"], "The picture is empty"),
+    (Has, &["the animation is too large"], "This animation is too big to convert. It has too many frames, or they are too large"),
+    (Has, &["the file is too large to open"], "The file is too big to open"),
+    (Has, &["too large to open", "size exceeds limit"], "The picture is too big to open"),
+    (Has, &["colour profile is too large"], "The picture's colour profile is too big"),
+    (Has, &["colour profile:"], "The picture's colour profile is damaged or not supported"),
+    (Has, &["webp can't be larger"], "A WebP can't be larger than 16384 px on a side (16383 when lossy). Try a smaller size"),
+    (Has, &["gif can't be larger"], "A GIF can't be larger than 65535 px on a side. Try a smaller size"),
+    (Has, &["the result would be larger than"], "The result would be too big (over 2 GB). Try a smaller size or fewer frames"),
+    (Has, &["is too large"], "The converted picture would be too big. Try a smaller size"),
+    (Has, &["can't hold more than 8 bits"], "This format can't hold more than 8 bits per colour"),
+    (Has, &["only gif and webp can hold an animation"], "Only GIF and WebP can hold an animation"),
+    (Has, &["the animation has no frames"], "The animation has no frames"),
+    (Has, &["can't start the decoder", "can't find snipping.exe", "no decoder output", "unexpected decoder answer"], "Snipping couldn't get an answer from its file reader. Try again"),
+    (Ends, &["decoding failed (internal error)"], "Snipping couldn't decode this file. It may be damaged"),
+    (Ends, &["(internal error)"], "Something went wrong inside Snipping while converting this file"),
+    (Has, &["started twice", "rgba image"], "Something went wrong inside Snipping while converting this file"),
+    (Has, &["frames don't match"], "The animation is damaged: its frames don't match its size"),
+    (Has, &["failed to create whole tree"], "Snipping can't create the folder for the results. Check that its drive or network location is connected"),
 ];
 
 const LONGEST: usize = 160;
 
 pub fn plain(raw: &str) -> String {
-    let (reading, inner) = split_source(raw.trim());
+    let raw = raw.trim();
+    let (reading, inner) = if raw.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("can't read ") || p.eq_ignore_ascii_case("can't open ")) {
+        (true, raw.find(": ").map_or("", |at| raw[at + 2..].trim()))
+    } else {
+        (false, raw)
+    };
     if let Some((format, body)) = inner.split_once(": ").filter(|(f, _)| FORMATS.contains(f)) {
-        return tagged(format, body);
-    }
-    let low = inner.to_lowercase();
-    if let Some((_, _, text)) = KNOWN.iter().find(|(at, phrase, _)| at.hits(&low, phrase)) {
-        return text.to_string();
-    }
-    if let Some(code) = os_error(inner) {
-        if let Some(text) = windows_error(code, reading) {
+        let low = body.to_lowercase();
+        if let Some((_, _, text)) = TAGGED.iter().find(|(f, phrase, _)| (f.is_empty() || f == &format) && low.contains(phrase)) {
             return text.to_string();
         }
-        if reading {
-            let said = tidy(&strip_os_error(inner));
-            return if said.is_empty() { "Windows couldn't read the file".to_string() } else { format!("Windows couldn't read the file: {said}") };
+        if let Some(msg) = os_message(body, false, true) {
+            return msg;
         }
+        let numbered = low.strip_prefix("frame ").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        if numbered || OURS.iter().any(|o| low.starts_with(o)) {
+            return capped(tidy(&format!("{format}: {}", strip_paths(body))));
+        }
+        return format!("The {format} step failed. The picture may be damaged, too big, or not supported");
+    }
+    let low = inner.to_lowercase();
+    if let Some((_, _, text)) = KNOWN.iter().find(|(at, phrases, _)| {
+        phrases.iter().any(|p| match at {
+            Has => low.contains(p),
+            Starts => low.starts_with(p),
+            Ends => low.ends_with(p),
+        })
+    }) {
+        return text.to_string();
+    }
+    if let Some(msg) = os_message(inner, reading, false) {
+        return msg;
     }
     if low.contains("resize:") {
         return "Snipping couldn't resize the picture".to_string();
@@ -107,57 +110,34 @@ pub fn plain(raw: &str) -> String {
     if text.is_empty() { "The conversion failed".to_string() } else { capped(text) }
 }
 
-fn tagged(format: &str, body: &str) -> String {
-    let low = body.to_lowercase();
-    if let Some((_, _, text)) = TAGGED.iter().find(|(f, phrase, _)| (f.is_empty() || f == &format) && low.contains(phrase)) {
-        return text.to_string();
-    }
-    if let Some(code) = os_error(body) {
-        if let Some(text) = windows_error(code, false) {
-            return text.to_string();
-        }
-        let said = tidy(&strip_paths(&strip_os_error(body)));
-        return if said.is_empty() { "A file couldn't be read or written".to_string() } else { capped(said) };
-    }
-    let numbered_frame = low.strip_prefix("frame ").is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-    if numbered_frame || OURS.iter().any(|o| low.starts_with(o)) {
-        return capped(tidy(&format!("{format}: {}", strip_paths(body))));
-    }
-    format!("The {format} step failed. The picture may be damaged, too big, or not supported")
-}
-
-fn split_source(raw: &str) -> (bool, &str) {
-    let reads = raw.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("can't read ") || p.eq_ignore_ascii_case("can't open "));
-    if !reads {
-        return (false, raw);
-    }
-    match raw.find(": ") {
-        Some(at) => (true, raw[at + 2..].trim()),
-        None => (true, ""),
-    }
-}
-
-fn os_error(raw: &str) -> Option<u32> {
+fn os_message(raw: &str, reading: bool, tagged: bool) -> Option<String> {
     let at = raw.find("(os error ")? + "(os error ".len();
-    let digits: String = raw[at..].chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
-}
-
-fn windows_error(code: u32, reading: bool) -> Option<&'static str> {
-    Some(match (code, reading) {
-        (2 | 3, true) => "The file wasn't found. It may have been moved or deleted",
-        (2 | 3, false) => "A file or folder wasn't found. It may have been moved or deleted",
-        (5, true) => "Windows denied access to the file",
-        (5, false) => "Windows denied access to a file or folder",
-        (32 | 33, true) => "Another program is using the file",
-        (32 | 33, false) => "Another program is using a file this needs",
-        (39 | 112, _) => "The disk is full",
-        (19, _) => "The disk is write-protected",
-        (21, _) => "The drive isn't ready",
-        (53 | 64 | 67, _) => "The network location can't be reached",
-        (123 | 161 | 206, true) => "The file's name or path isn't allowed",
-        (123 | 161 | 206, false) => "A file name or folder path is too long or not allowed",
-        _ => return None,
+    let code: u32 = raw[at..].chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()?;
+    let win = match (code, reading) {
+        (2 | 3, true) => Some("The file wasn't found. It may have been moved or deleted"),
+        (2 | 3, false) => Some("A file or folder wasn't found. It may have been moved or deleted"),
+        (5, true) => Some("Windows denied access to the file"),
+        (5, false) => Some("Windows denied access to a file or folder"),
+        (32 | 33, true) => Some("Another program is using the file"),
+        (32 | 33, false) => Some("Another program is using a file this needs"),
+        (39 | 112, _) => Some("The disk is full"),
+        (19, _) => Some("The disk is write-protected"),
+        (21, _) => Some("The drive isn't ready"),
+        (53 | 64 | 67, _) => Some("The network location can't be reached"),
+        (123 | 161 | 206, true) => Some("The file's name or path isn't allowed"),
+        (123 | 161 | 206, false) => Some("A file name or folder path is too long or not allowed"),
+        _ => None,
+    };
+    if let Some(text) = win {
+        return Some(text.to_string());
+    }
+    if tagged {
+        let said = tidy(&strip_paths(&strip_os_error(raw)));
+        return Some(if said.is_empty() { "A file couldn't be read or written".to_string() } else { capped(said) });
+    }
+    reading.then(|| {
+        let said = tidy(&strip_os_error(raw));
+        if said.is_empty() { "Windows couldn't read the file".to_string() } else { format!("Windows couldn't read the file: {said}") }
     })
 }
 

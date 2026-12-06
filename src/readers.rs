@@ -1,5 +1,6 @@
-use crate::convert::{MAX_DECODE_PIXELS, MAX_DECODE_SIDE, check_size, pixel_buffer};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::convert::*;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use heic::heif::{FourCC, HeifContainer, Item, ItemType};
 
 type Rgba = (Vec<u8>, u32, u32);
 
@@ -9,20 +10,20 @@ pub fn is_raw(ext: &str) -> bool {
     RAW_EXTS.contains(&ext)
 }
 
-pub fn heic_any(bytes: &[u8]) -> Result<crate::convert::Picture> {
-    use crate::convert::{Decoded, Picture};
+pub fn heic_any(bytes: &[u8]) -> Result<Picture> {
     let info = heic::ImageInfo::from_bytes(bytes).map_err(|e| anyhow!("HEIC: {e:?}"))?;
     check_size(info.width, info.height)?;
-    heic_decodable(bytes)?;
-    if info.bit_depth <= 8 && !matches!(info.transfer_characteristics, 16 | 18) {
-        let icc = info.icc_profile.clone().or_else(|| crate::color::from_cicp(info.color_primaries as u8, info.transfer_characteristics as u8));
-        return heic(bytes).map(|(px, w, h)| Picture { px: Decoded::Eight(px, w, h), icc });
+    let eight_bit = info.bit_depth <= 8 && !matches!(info.transfer_characteristics, 16 | 18);
+    let layout = heic_layout(bytes, eight_bit)?;
+    if eight_bit {
+        let icc = info.icc_profile.or_else(|| crate::color::from_cicp(info.color_primaries as u8, info.transfer_characteristics as u8));
+        return heic(bytes, layout.grid).map(|(px, w, h)| Picture { px: Decoded::Eight(px, w, h), icc });
     }
     let frame = heic::DecoderConfig::new().decode_to_frame(bytes).map_err(|e| anyhow!("HEIC: {e}"))?;
-    Ok(Picture { px: Decoded::Deep(crate::deep::from_heic_frame(&frame)?), icc: info.icc_profile })
+    Ok(Picture { px: Decoded::Deep(crate::deep::from_heic_frame(&frame, layout.alpha_bd)?), icc: info.icc_profile })
 }
 
-pub fn heic(bytes: &[u8]) -> Result<Rgba> {
+fn heic(bytes: &[u8], grid: Option<(u32, u32)>) -> Result<Rgba> {
     use heic::{DecoderConfig, HeicError, Limits, PixelLayout};
     let mut limits = Limits::default();
     limits.max_width = Some(MAX_DECODE_SIDE as u64);
@@ -31,7 +32,7 @@ pub fn heic(bytes: &[u8]) -> Result<Rgba> {
     limits.max_memory_bytes = Some(1 << 30);
     let config = DecoderConfig::new();
     let request = || config.decode_request(bytes).with_output_layout(PixelLayout::Rgba8).with_limits(&limits);
-    if let Some((w, h)) = plain_grid(bytes) {
+    if let Some((w, h)) = grid {
         check_size(w, h)?;
         let mut px = pixel_buffer(w as usize * h as usize * 4, 0u8)?;
         match request().decode_into(&mut px) {
@@ -49,32 +50,32 @@ pub fn heic(bytes: &[u8]) -> Result<Rgba> {
     Ok((out.data, out.width, out.height))
 }
 
-const HEIC_ALPHA: [&str; 2] = ["urn:mpeg:hevc:2015:auxid:1", "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"];
-
-fn plain_grid(bytes: &[u8]) -> Option<(u32, u32)> {
-    use heic::heif::{FourCC, ItemType};
-    let file = heic::heif::parse(bytes, &heic::Unstoppable).ok()?;
-    let grid = file.primary_item().filter(|p| p.item_type == ItemType::Grid && p.transforms.is_empty())?;
+fn plain_grid(file: &HeifContainer<'_>, grid: &Item) -> Option<(u32, u32)> {
     let tile = file.get_item(*file.get_item_references(grid.id, FourCC::DIMG).first()?)?;
-    if tile.hevc_config.is_none() || HEIC_ALPHA.iter().any(|urn| !file.find_auxiliary_items(grid.id, urn).is_empty()) {
-        return None;
-    }
+    tile.hevc_config.as_ref()?;
     let d = file.get_item_data(grid.id).ok()?;
     let n = |at: usize, len: usize| d.get(at..at + len).map(|v| v.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)));
     if d.get(1)? & 1 != 0 { Some((n(4, 4)?, n(8, 4)?)) } else { Some((n(4, 2)?, n(6, 2)?)) }
 }
 
-fn heic_decodable(bytes: &[u8]) -> Result<()> {
-    use heic::heif::{FourCC, ItemType};
+struct HeicLayout {
+    grid: Option<(u32, u32)>,
+    alpha_bd: Option<u8>,
+}
+
+fn heic_layout(bytes: &[u8], eight_bit: bool) -> Result<HeicLayout> {
     let file = heic::heif::parse(bytes, &heic::Unstoppable).map_err(|e| anyhow!("HEIC: {e}"))?;
     let Some(primary) = file.primary_item() else {
-        return Ok(());
+        return Ok(HeicLayout { grid: None, alpha_bd: None });
     };
     let (mut todo, mut seen, mut depth) = (vec![primary.id], std::collections::HashSet::new(), None);
     while let Some(id) = todo.pop() {
         let Some(item) = file.get_item(id).filter(|_| seen.insert(id)) else {
             continue;
         };
+        if let Some((iw, ih)) = item.dimensions {
+            check_size(iw, ih)?;
+        }
         let refs = file.get_item_references(id, FourCC::DIMG);
         match item.item_type {
             ItemType::Grid | ItemType::Iovl => todo.extend(refs),
@@ -87,8 +88,13 @@ fn heic_decodable(bytes: &[u8]) -> Result<()> {
             }
         }
     }
-    let alpha = HEIC_ALPHA.into_iter().find_map(|urn| file.find_auxiliary_items(primary.id, urn).first().copied()).and_then(|id| file.get_item(id));
-    if let Some(alpha) = alpha {
+    let alpha = ["urn:mpeg:hevc:2015:auxid:1", "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"]
+        .into_iter().find_map(|urn| file.find_auxiliary_items(primary.id, urn).first().copied());
+    let mut alpha_bd = None;
+    if let Some(alpha) = alpha.and_then(|id| file.get_item(id)) {
+        if let Some((aw, ah)) = alpha.dimensions {
+            check_size(aw, ah)?;
+        }
         let Some(config) = &alpha.hevc_config else { bail!("HEIC: transparency that is not a single HEVC picture is not supported") };
         if let Some(why) = hevc_unsupported(&file, &alpha) {
             bail!("HEIC: transparency coded as {why} is not supported");
@@ -99,11 +105,15 @@ fn heic_decodable(bytes: &[u8]) -> Result<()> {
         if !primary.transforms.is_empty() {
             bail!("HEIC: transparency on a rotated, mirrored or cropped picture is not supported");
         }
+        alpha_bd = Some(config.bit_depth_luma_minus8.saturating_add(8));
     }
-    Ok(())
+    let grid = (eight_bit && alpha.is_none() && primary.item_type == ItemType::Grid && primary.transforms.is_empty())
+        .then(|| plain_grid(&file, &primary))
+        .flatten();
+    Ok(HeicLayout { grid, alpha_bd })
 }
 
-fn hevc_unsupported(file: &heic::heif::HeifContainer<'_>, item: &heic::heif::Item) -> Option<&'static str> {
+fn hevc_unsupported(file: &HeifContainer<'_>, item: &Item) -> Option<&'static str> {
     let config = item.hevc_config.as_ref()?;
     match config.chroma_format {
         0 => return Some("grayscale HEVC"),
@@ -137,26 +147,22 @@ fn hevc_unsupported(file: &heic::heif::HeifContainer<'_>, item: &heic::heif::Ite
 }
 
 fn pps_lossless(unit: &[u8]) -> bool {
-    fn golomb(bits: &mut impl Iterator<Item = bool>) -> Option<()> {
-        match bits.position(|b| b)? {
+    fn g(bits: &mut impl Iterator<Item = bool>, n: usize) -> Option<()> {
+        (0..n).try_for_each(|_| match bits.position(|b| b)? {
             0 => Some(()),
-            n => bits.nth(n - 1).map(drop),
-        }
+            m => bits.nth(m - 1).map(drop),
+        })
     }
     let mut bits = unit.iter().skip(2).flat_map(|b| (0..8).rev().map(move |i| b >> i & 1 == 1));
     let mut read = || {
-        golomb(&mut bits)?;
-        golomb(&mut bits)?;
+        g(&mut bits, 2)?;
         bits.nth(6)?;
-        golomb(&mut bits)?;
-        golomb(&mut bits)?;
-        golomb(&mut bits)?;
+        g(&mut bits, 3)?;
         bits.nth(1)?;
         if bits.next()? {
-            golomb(&mut bits)?;
+            g(&mut bits, 1)?;
         }
-        golomb(&mut bits)?;
-        golomb(&mut bits)?;
+        g(&mut bits, 2)?;
         bits.nth(2)?;
         bits.next()
     };
@@ -170,15 +176,16 @@ pub fn jpeg2000(bytes: &[u8]) -> Result<Rgba> {
     check_size(w, h)?;
     let alpha = image.has_alpha();
     let channels = image.color_space().num_channels() as usize;
+    ensure!(channels > 0, "JPEG 2000: the image has no color channels");
     let cmyk = matches!(image.color_space(), ColorSpace::CMYK);
     let mut ctx = DecoderContext::default();
     let decoded = image.decode(&mut ctx).map_err(|e| anyhow!("JPEG 2000: {e:?}"))?;
     let data = decoded.data_u8();
     let stride = channels + usize::from(alpha);
-    if stride == 0 || data.len() < w as usize * h as usize * stride {
+    if data.len() < w as usize * h as usize * stride {
         bail!("JPEG 2000: the decoder returned too little data");
     }
-    let mut out = crate::convert::pixel_capacity(w as usize * h as usize * 4)?;
+    let mut out = pixel_capacity(w as usize * h as usize * 4)?;
     for px in data.chunks_exact(stride).take(w as usize * h as usize) {
         let a = if alpha { px[channels] } else { 255 };
         match channels {
@@ -197,102 +204,63 @@ pub fn jpeg2000(bytes: &[u8]) -> Result<Rgba> {
 }
 
 pub fn psd(bytes: &[u8]) -> Result<Rgba> {
-    if bytes.len() < 26 || &bytes[..4] != b"8BPS" {
-        bail!("not a Photoshop file");
-    }
-    let h = u32::from_be_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
-    let w = u32::from_be_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+    let (header, mut data) = bytes.split_first_chunk::<26>().filter(|(h, _)| h.starts_with(b"8BPS")).context("not a Photoshop file")?;
+    let [h, w] = [14, 18].map(|at| u32::from_be_bytes(header[at..at + 4].try_into().unwrap()));
     check_size(w, h)?;
-    let depth = u16::from_be_bytes([bytes[22], bytes[23]]);
-    let mode = u16::from_be_bytes([bytes[24], bytes[25]]);
-    if !matches!(mode, 1 | 3) {
-        bail!("Photoshop: only RGB and grayscale documents are supported (this one is CMYK, indexed, Lab or similar)");
-    }
-    if depth != 8 {
-        bail!("Photoshop: only 8-bit documents are supported");
-    }
-    if bytes[4..6] != [0, 1] {
-        bail!("Photoshop: large documents (PSB) are not supported");
-    }
-    let channels = u16::from_be_bytes([bytes[12], bytes[13]]) as usize;
-    let colours = if mode == 1 { 1 } else { 3 };
-    if channels < colours {
-        bail!("Photoshop: the document has too few channels");
-    }
-    let cut = || anyhow!("Photoshop: the file is cut off");
-    let be32 = |at: usize| bytes.get(at..at + 4).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as usize).ok_or_else(cut);
-    let resources = 30 + be32(26)?;
-    let layers = resources + 4 + be32(resources)?;
-    let image_data = layers + 4 + be32(layers)?;
-    let mut at = resources + 4;
-    while at + 12 <= layers.min(bytes.len()) && &bytes[at..at + 4] == b"8BIM" {
-        let id = u16::from_be_bytes([bytes[at + 4], bytes[at + 5]]);
-        let name = (bytes[at + 6] as usize + 2) & !1;
-        let size = be32(at + 6 + name)?;
-        let data = at + 10 + name;
-        if id == 1057 && size > 4 && bytes.get(data + 4) == Some(&0) {
-            bail!("Photoshop: the document was saved without Maximize Compatibility, so it holds no flattened picture");
-        }
-        at = data + size + (size & 1);
-    }
-    let transparency = channels > colours && psd_merged_transparency(bytes, layers + 4, image_data);
+    let colours = match &header[24..26] {
+        [0, 1] => 1,
+        [0, 3] => 3,
+        _ => bail!("Photoshop: only RGB and grayscale documents are supported (this one is CMYK, indexed, Lab or similar)"),
+    };
+    ensure!(header[22..24] == [0, 8], "Photoshop: only 8-bit documents are supported");
+    ensure!(header[4..6] == [0, 1], "Photoshop: large documents (PSB) are not supported");
+    let channels = u16::from_be_bytes([header[12], header[13]]) as usize;
+    ensure!(channels >= colours, "Photoshop: the document has too few channels");
+
+    let mut section = || psd_block(&mut data).context(PSD_TRUNCATED);
+    let (_, resources, layers) = (section()?, section()?, section()?);
+    ensure!(psd_has_composite(resources).context(PSD_TRUNCATED)?,
+        "Photoshop: the document was saved without Maximize Compatibility, so it holds no flattened picture");
+    let transparency = channels > colours && psd_merged_transparency(layers);
     let (w, h) = (w as usize, h as usize);
     let wanted = colours + usize::from(transparency);
-    let data = bytes.get(image_data..).ok_or_else(cut)?;
-    let compression = data.get(..2).ok_or_else(cut)?;
-    let needed = match compression {
-        [0, 0] => 2 + wanted * h * w,
+    let (compression, data) = data.split_first_chunk::<2>().context(PSD_TRUNCATED)?;
+    let (mut planes, sizes) = match compression {
+        [0, 0] => (data.get(..wanted * h * w).context(PSD_TRUNCATED)?, &[][..]),
         [0, 1] => {
-            let table = data.get(2..2 + channels * h * 2).ok_or_else(cut)?;
+            let (table, planes) = data.split_at_checked(channels * h * 2).context(PSD_TRUNCATED)?;
+            let sizes = &table.as_chunks::<2>().0[..wanted * h];
             let least = 2 * w.div_ceil(128);
-            let mut total = 2 + table.len();
-            for i in 0..wanted * h {
-                let n = usize::from(u16::from_be_bytes([table[2 * i], table[2 * i + 1]]));
-                if n < least {
-                    return Err(cut());
-                }
-                total += n;
-            }
-            total
-        }
-        _ => 0,
-    };
-    if data.len() < needed {
-        return Err(cut());
-    }
-    let mut out = crate::convert::pixel_buffer(w * h * 4, 255u8)?;
-    let mut put = |c: usize, y: usize, row: &[u8]| {
-        for (p, &v) in out[y * w * 4..(y + 1) * w * 4].as_chunks_mut::<4>().0.iter_mut().zip(row) {
-            match c {
-                _ if c == colours => p[3] = v,
-                0 if colours == 1 => p[..3].fill(v),
-                _ => p[c] = v,
-            }
-        }
-    };
-    match compression {
-        [0, 0] => {
-            for c in 0..wanted {
-                for y in 0..h {
-                    put(c, y, data.get(2 + (c * h + y) * w..).and_then(|r| r.get(..w)).ok_or_else(cut)?);
-                }
-            }
-        }
-        [0, 1] => {
-            let table = data.get(2..2 + channels * h * 2).ok_or_else(cut)?;
-            let mut at = 2 + table.len();
-            let mut row = Vec::with_capacity(w);
-            for c in 0..wanted {
-                for y in 0..h {
-                    let len = u16::from_be_bytes([table[(c * h + y) * 2], table[(c * h + y) * 2 + 1]]) as usize;
-                    row.clear();
-                    unpack_bits(data.get(at..at + len).ok_or_else(cut)?, w, &mut row)?;
-                    put(c, y, &row);
-                    at += len;
-                }
-            }
+            let total = sizes.iter().map(|&size| usize::from(u16::from_be_bytes(size)))
+                .try_fold(0, |total, size| (size >= least).then_some(total + size)).context(PSD_TRUNCATED)?;
+            (planes.get(..total).context(PSD_TRUNCATED)?, sizes)
         }
         _ => bail!("Photoshop: the composite uses a compression that is not supported"),
+    };
+    let mut row = pixel_buffer(if sizes.is_empty() { 0 } else { w }, 0u8)?;
+    let mut sizes = sizes.iter();
+    let mut out = pixel_buffer(w * h * 4, 255u8)?;
+    for c in 0..wanted {
+        let channel = if c == colours { 3 } else { c };
+        let gray = colours == 1 && c == 0;
+        for dst in out.chunks_exact_mut(w * 4) {
+            let size = sizes.next().map_or(w, |&n| usize::from(u16::from_be_bytes(n)));
+            let (stored, rest) = planes.split_at(size);
+            planes = rest;
+            let src = if row.is_empty() {
+                stored
+            } else {
+                unpack_bits(stored, &mut row).context("Photoshop: a row of the composite is cut short")?;
+                row.as_slice()
+            };
+            for (pixel, &value) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                if gray {
+                    pixel[..3].fill(value);
+                } else {
+                    pixel[channel] = value;
+                }
+            }
+        }
     }
     if transparency {
         for p in out.as_chunks_mut::<4>().0.iter_mut() {
@@ -307,55 +275,72 @@ pub fn psd(bytes: &[u8]) -> Result<Rgba> {
     Ok((out, w as u32, h as u32))
 }
 
-fn psd_merged_transparency(b: &[u8], at: usize, end: usize) -> bool {
-    let b = &b[..end.min(b.len())];
-    let end = b.len();
-    let be32 = |at: usize| b.get(at..at + 4).map(|v| u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as usize);
-    let negative = |at: usize| b.get(at..at + 2).is_some_and(|v| i16::from_be_bytes([v[0], v[1]]) < 0);
-    let Some(info) = be32(at) else { return false };
-    if info >= 2 && negative(at + 4) {
+const PSD_TRUNCATED: &str = "Photoshop: the file is cut off";
+
+fn psd_block<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (size, rest) = input.split_first_chunk::<4>()?;
+    let (block, rest) = rest.split_at_checked(u32::from_be_bytes(*size) as usize)?;
+    *input = rest;
+    Some(block)
+}
+
+fn psd_has_composite(mut resources: &[u8]) -> Option<bool> {
+    while resources.starts_with(b"8BIM") {
+        let header = resources.first_chunk::<7>()?;
+        let name = (usize::from(header[6]) + 2) & !1;
+        resources = resources.get(6 + name..)?;
+        let data = psd_block(&mut resources)?;
+        if header[4..6] == 1057u16.to_be_bytes() && data.get(4) == Some(&0) {
+            return Some(false);
+        }
+        resources = resources.get(data.len() % 2..)?;
+    }
+    Some(true)
+}
+
+fn psd_merged_transparency(mut layers: &[u8]) -> bool {
+    let negative = |info: &[u8]| info.first_chunk::<2>().is_some_and(|&n| i16::from_be_bytes(n) < 0);
+    let Some(info) = psd_block(&mut layers) else { return false };
+    if negative(info) {
         return true;
     }
-    let Some(mask) = be32(at + 4 + info) else {
+    if psd_block(&mut layers).is_none() {
         return false;
-    };
-    let mut at = at + 8 + info + mask;
-    while at + 12 <= end && matches!(&b[at..at + 4], b"8BIM" | b"8B64") {
-        match &b[at + 4..at + 8] {
+    }
+    while let Some((tag, rest)) = layers.split_first_chunk::<8>()
+        && matches!(&tag[..4], b"8BIM" | b"8B64")
+    {
+        layers = rest;
+        let Some(data) = psd_block(&mut layers) else { return false };
+        match &tag[4..] {
             b"Mtrn" | b"Mt16" | b"Mt32" => return true,
-            b"Layr" | b"Lr16" | b"Lr32" if negative(at + 12) => return true,
+            b"Layr" | b"Lr16" | b"Lr32" if negative(data) => return true,
             _ => {}
         }
-        at += 12 + be32(at + 8).unwrap_or(0);
-        while at < end && b[at] == 0 {
-            at += 1;
-        }
+        layers = layers.iter().position(|&byte| byte != 0).map_or(&[][..], |at| &layers[at..]);
     }
     false
 }
 
-fn unpack_bits(mut row: &[u8], w: usize, out: &mut Vec<u8>) -> Result<()> {
-    let short = || anyhow!("Photoshop: a row of the composite is cut short");
-    let end = out.len() + w;
-    while out.len() < end {
-        let (&n, rest) = row.split_first().ok_or_else(short)?;
-        row = rest;
-        match n {
-            0..=127 => {
-                let (lit, rest) = row.split_at_checked(n as usize + 1).ok_or_else(short)?;
-                out.extend_from_slice(lit);
-                row = rest;
-            }
-            128 => {}
-            _ => {
-                let (&v, rest) = row.split_first().ok_or_else(short)?;
-                out.resize(out.len() + 257 - n as usize, v);
-                row = rest;
-            }
+fn unpack_bits(mut packed: &[u8], mut out: &mut [u8]) -> Option<()> {
+    while !out.is_empty() {
+        let (&code, tail) = packed.split_first()?;
+        if code == 128 {
+            packed = tail;
+            continue;
         }
+        let literal = code < 128;
+        let len = if literal { usize::from(code) + 1 } else { 257 - usize::from(code) };
+        let (data, rest) = tail.split_at_checked(if literal { len } else { 1 })?;
+        let (dest, remaining) = out.split_at_mut(len.min(out.len()));
+        if literal {
+            dest.copy_from_slice(&data[..dest.len()]);
+        } else {
+            dest.fill(data[0]);
+        }
+        (packed, out) = (rest, remaining);
     }
-    out.truncate(end);
-    Ok(())
+    Some(())
 }
 
 pub fn svg(bytes: &[u8]) -> Result<Rgba> {
@@ -394,8 +379,8 @@ pub fn svg(bytes: &[u8]) -> Result<Rgba> {
 
 pub fn raw(bytes: &[u8]) -> Result<Rgba> {
     let img = rawloader::decode(&mut std::io::Cursor::new(bytes)).map_err(|_| anyhow!("RAW: imagepipe: Don't know how to decode image"))?;
-    let w = u32::try_from(img.width).map_err(|_| anyhow!("RAW: the picture is too large"))?;
-    let h = u32::try_from(img.height).map_err(|_| anyhow!("RAW: the picture is too large"))?;
+    let dim = |v| u32::try_from(v).map_err(|_| anyhow!("RAW: the picture is too large"));
+    let (w, h) = (dim(img.width)?, dim(img.height)?);
     check_size(w, h)?;
     let samples = match &img.data {
         rawloader::RawImageData::Integer(d) => d.len(),
@@ -409,29 +394,24 @@ pub fn raw(bytes: &[u8]) -> Result<Rgba> {
     if transverse {
         (pipeline.ops.transform.fliph, pipeline.ops.transform.flipv) = (false, true);
     }
-    neutral_at_d65(&mut pipeline.ops.tolab);
+    const D65: [f32; 3] = [0.95047, 1.0, 1.08883];
+    for (j, row) in pipeline.ops.tolab.xyz_to_cam.iter().enumerate() {
+        let (to_e, to_d65): (f32, f32) = (row.iter().sum(), row.iter().zip(D65).map(|(c, w)| c * w).sum());
+        if to_e.is_normal() && to_d65.is_normal() {
+            for xyz in &mut pipeline.ops.tolab.cam_to_xyz_normalized {
+                xyz[j] *= to_d65 / to_e;
+            }
+        }
+    }
     let img = pipeline.output_8bit();
     let (w, h) = (img.width as u32, img.height as u32);
     check_size(w, h)?;
     if img.data.len() < w as usize * h as usize * 3 {
         bail!("RAW: the decoder returned too little data");
     }
-    let mut out = crate::convert::pixel_capacity(w as usize * h as usize * 4)?;
+    let mut out = pixel_capacity(w as usize * h as usize * 4)?;
     for p in img.data.as_chunks::<3>().0.iter().take(w as usize * h as usize) {
         out.extend_from_slice(&[p[0], p[1], p[2], 255]);
     }
     Ok((out, w, h))
-}
-
-fn neutral_at_d65(tolab: &mut imagepipe::colorspaces::OpToLab) {
-    const D65: [f32; 3] = [0.95047, 1.0, 1.08883];
-    for (j, row) in tolab.xyz_to_cam.iter().enumerate() {
-        let to_e: f32 = row.iter().sum();
-        let to_d65: f32 = row.iter().zip(D65).map(|(c, w)| c * w).sum();
-        if to_e.is_normal() && to_d65.is_normal() {
-            for xyz in &mut tolab.cam_to_xyz_normalized {
-                xyz[j] *= to_d65 / to_e;
-            }
-        }
-    }
 }

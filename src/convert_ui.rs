@@ -1,34 +1,25 @@
-use crate::{
-    convert::{IfExists, Kind, Output, Params, PngLevel, Progress, ResizeFilter, ResizeMode, Source},
-    settings::{
-        EASE_OUT, EASE_PAGE, EASE_PILL, EASE_SPRING, HOVER_MS, KNOB_MS, PILL_MS, Presses, Tween, accent_paint, accent_paint_a, bezier, center_on_cursor_monitor, enable_acrylic, glass_card,
-        glass_chip, mix, paint, paint4, press_wash, pressed_rect, render_background, round_corners, set_dark_mode, strip_caption_buttons,
-    },
-    text::Text,
-    theme::Pal,
-    toolbar::rrect,
-};
+use crate::color::embeds;
+use crate::convert::*;
+use crate::convert_prefs::{ConvertPrefs, MAX_FIELD_CHARS, dimension};
+use crate::deep::can_hold;
+use crate::failmsg::plain;
+use crate::menu::polyline;
+use crate::settings::*;
+use crate::text::{Text, needs_shaping, normalize_display};
 use anyhow::Result;
-use std::{
-    collections::HashSet,
-    num::NonZeroU32,
-    path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
-use tiny_skia::{Color, FillRule, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform};
+use std::collections::HashSet;
+use std::io::{BufRead, Seek};
+use std::mem::swap;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::time::Instant;
+use tiny_skia::{Color, Pixmap};
 use unicode_segmentation::UnicodeSegmentation;
-use winit::{
-    dpi::LogicalSize,
-    event_loop::ActiveEventLoop,
-    keyboard::ModifiersState,
-    platform::windows::WindowAttributesExtWindows,
-    window::{Window, WindowId},
-};
+use winit::event_loop::ActiveEventLoop;
 
 pub const W: f32 = 820.0;
 pub const H: f32 = 720.0;
-const TITLE_H: f32 = 40.0;
 const TOP: f32 = 52.0;
 const LEFT_X: f32 = 16.0;
 const LEFT_W: f32 = 296.0;
@@ -115,79 +106,83 @@ impl LineEdit {
         Self { text: s.to_string(), caret: s.len(), all: false }
     }
 
-    pub fn insert(&mut self, c: char) {
-        if c.is_control() {
+    pub fn insert_str(&mut self, s: &str) {
+        let mut chars = s.chars().filter(|c| !c.is_control()).peekable();
+        if chars.peek().is_none() {
             return;
         }
-        if self.all {
+        if std::mem::take(&mut self.all) {
             self.text.clear();
             self.caret = 0;
-            self.all = false;
         }
-        if self.text.chars().count() < 120 {
+        let room = MAX_FIELD_CHARS.saturating_sub(self.text.chars().count());
+        for c in chars.take(room) {
             self.text.insert(self.caret, c);
             self.caret += c.len_utf8();
         }
     }
 
-    pub fn insert_str(&mut self, s: &str) {
-        for c in s.chars().filter(|c| !c.is_control()) {
-            if !self.all && self.text.chars().count() >= 120 {
-                break;
+    pub fn handle_key(&mut self, key: &winit::keyboard::Key, ctrl: bool) {
+        use winit::keyboard::{Key, NamedKey};
+        let prev = || self.text[..self.caret].grapheme_indices(true).next_back().map_or(0, |(i, _)| i);
+        let next = || self.text[self.caret..].graphemes(true).next().map_or(self.caret, |g| self.caret + g.len());
+        match key {
+            Key::Named(NamedKey::Backspace) => {
+                if std::mem::take(&mut self.all) {
+                    self.text.clear();
+                    self.caret = 0;
+                } else if self.caret > 0 {
+                    let p = prev();
+                    self.text.replace_range(p..self.caret, "");
+                    self.caret = p;
+                }
             }
-            self.insert(c);
+            Key::Named(NamedKey::Delete) => {
+                if std::mem::take(&mut self.all) {
+                    self.text.clear();
+                    self.caret = 0;
+                } else {
+                    let n = next();
+                    if n > self.caret {
+                        self.text.replace_range(self.caret..n, "");
+                    }
+                }
+            }
+            Key::Named(NamedKey::ArrowLeft) => (self.all, self.caret) = (false, prev()),
+            Key::Named(NamedKey::ArrowRight) => (self.all, self.caret) = (false, next()),
+            Key::Named(NamedKey::Home) => (self.all, self.caret) = (false, 0),
+            Key::Named(NamedKey::End) => (self.all, self.caret) = (false, self.text.len()),
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => self.all = true,
+            _ => {}
         }
     }
+}
 
-    fn prev_boundary(&self) -> usize {
-        self.text[..self.caret].grapheme_indices(true).next_back().map_or(0, |(i, _)| i)
-    }
+const EDITORS: [Wd; 4] = [Wd::FTemplate, Wd::FPercent, Wd::FW, Wd::FH];
 
-    fn next_boundary(&self) -> usize {
-        self.text[self.caret..].graphemes(true).next().map_or(self.caret, |g| self.caret + g.len())
-    }
+fn edit_fields(prefs: &ConvertPrefs) -> [LineEdit; 4] {
+    [prefs.template.as_str(), &prefs.percent, &prefs.width, &prefs.height].map(LineEdit::new)
+}
 
-    pub fn backspace(&mut self) {
-        if self.all {
-            self.text.clear();
-            self.caret = 0;
-            self.all = false;
-        } else if self.caret > 0 {
-            let p = self.prev_boundary();
-            self.text.replace_range(p..self.caret, "");
-            self.caret = p;
-        }
+fn draft<'a>(params: &Params, [template, percent, width, height]: &'a [LineEdit; 4], resize: bool, mode: u8, filter: ResizeFilter) -> Result<(Params, &'a str), &'static str> {
+    let mut params = params.clone();
+    params.resize = if resize {
+        let mode = if mode == 0 {
+            ResizeMode::Percent(dimension(&percent.text).ok_or("Enter a percentage between 1 and 65535")?)
+        } else {
+            let w = dimension(&width.text).ok_or("Enter a width between 1 and 65535")? as u32;
+            let h = dimension(&height.text).ok_or("Enter a height between 1 and 65535")? as u32;
+            if mode == 1 { ResizeMode::Fit(w, h) } else { ResizeMode::Exact(w, h) }
+        };
+        Some((mode, filter))
+    } else {
+        None
+    };
+    let template = template.text.trim();
+    if template.is_empty() {
+        return Err("The file name can't be empty");
     }
-
-    pub fn delete(&mut self) {
-        if self.all {
-            return self.backspace();
-        }
-        let n = self.next_boundary();
-        if n > self.caret {
-            self.text.replace_range(self.caret..n, "");
-        }
-    }
-
-    pub fn left(&mut self) {
-        self.all = false;
-        self.caret = self.prev_boundary();
-    }
-
-    pub fn right(&mut self) {
-        self.all = false;
-        self.caret = self.next_boundary();
-    }
-
-    pub fn home(&mut self) {
-        self.all = false;
-        self.caret = 0;
-    }
-
-    pub fn end(&mut self) {
-        self.all = false;
-        self.caret = self.text.len();
-    }
+    Ok((params, template))
 }
 
 pub enum Ctl {
@@ -198,10 +193,6 @@ pub enum Ctl {
     Slider(f32, String, bool),
     Field,
     Button { label: &'static str, primary: bool, enabled: bool },
-}
-
-fn seg(labels: &[&str], sel: usize) -> Ctl {
-    Ctl::Seg(labels.iter().map(|l| l.to_string()).collect(), sel)
 }
 
 pub struct Placed {
@@ -218,8 +209,7 @@ pub struct RowText {
     pub desc: String,
 }
 
-type OptionRow = (&'static str, String, Vec<(Wd, Ctl, f32)>);
-
+#[derive(Default)]
 pub struct Layout {
     pub cards: Vec<[f32; 4]>,
     pub rows: Vec<RowText>,
@@ -228,32 +218,76 @@ pub struct Layout {
     pub list: [f32; 4],
 }
 
-#[derive(Default)]
-pub struct Estimating {
-    key: Option<(String, Params)>,
-    value: Option<Result<crate::convert::Estimate, String>>,
-    round: u64,
-    busy: bool,
-}
 
-impl Estimating {
-    fn begin(&mut self, key: (String, Params)) -> u64 {
-        static ROUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        self.key = Some(key);
-        self.value = None;
-        self.round = ROUND.fetch_add(1, Ordering::Relaxed) + 1;
-        self.busy = true;
-        self.round
+impl Layout {
+    fn place(&mut self, id: Wd, rect: [f32; 4], ctl: Ctl) {
+        self.items.push(Placed { id, rect, ctl });
     }
 
-    fn end(&mut self, round: u64, res: Result<crate::convert::Estimate, String>) {
-        if round == self.round {
-            self.busy = false;
-            self.value = Some(res);
+    fn card(&mut self, top: f32) {
+        self.cards.push([RIGHT_X, top, RIGHT_W, 0.0]);
+    }
+
+    fn end_card(&mut self, top: &mut f32) {
+        *top += self.cards.last().unwrap()[3] + 12.0;
+    }
+
+    fn option(&mut self, title: &'static str, desc: impl Into<String>, id: Wd, ctl: Ctl, width: f32) {
+        self.option_row(title, desc, [(id, ctl, width)]);
+    }
+
+    fn sw(&mut self, title: &'static str, on: bool, d: [&str; 2], id: Wd) {
+        self.option(title, d[usize::from(!on)], id, Ctl::Switch(on), 34.0);
+    }
+
+    fn option_row(&mut self, title: &'static str, desc: impl Into<String>, controls: impl IntoIterator<Item = (Wd, Ctl, f32)>) {
+        let card = self.cards.last_mut().unwrap();
+        let y = card[1] + card[3];
+        card[3] += ROW_H;
+        self.rows.push(RowText { x: RIGHT_X + 14.0, y, h: ROW_H, title, desc: desc.into() });
+        let mut right = RIGHT_X + RIGHT_W - 14.0;
+        for (id, ctl, width) in controls {
+            let height = match &ctl {
+                Ctl::Switch(_) => 20.0,
+                Ctl::Field => 26.0,
+                _ => 24.0,
+            };
+            let top = y + (ROW_H - height) / 2.0;
+            self.place(id, [right - width, top, width, height], ctl);
+            right -= width + 8.0;
         }
     }
 }
 
+struct EstimateJob {
+    params: Params,
+    round: u64,
+    value: Option<Result<Estimate, String>>,
+}
+
+impl EstimateJob {
+    fn text(&self, params: &Params) -> Option<String> {
+        if self.params != *params {
+            return None;
+        }
+        Some(match &self.value {
+            None => "Measuring on the first picture\u{2026}".to_string(),
+            Some(Err(_)) => "Couldn't measure this picture".to_string(),
+            Some(Ok(e)) => {
+                let mut s = human_size(e.bytes);
+                if let Some(o) = e.original.filter(|o| *o > 0) {
+                    s += &format!(" ({}% of the original)", (e.bytes * 100 + o / 2) / o);
+                }
+                match e.psnr {
+                    None => s += " \u{b7} identical pixels",
+                    Some(db) => s += &format!(" \u{b7} {db:.1} dB"),
+                }
+                s
+            }
+        })
+    }
+
+}
 struct Page {
     files: Vec<FileRow>,
     params: Params,
@@ -262,70 +296,52 @@ struct Page {
     status: Option<(String, bool)>,
 }
 
-impl Page {
-    fn new(animation: bool) -> Self {
-        Self { files: Vec::new(), params: crate::convert_prefs::default_params(animation), scroll: 0.0, progress: None, status: None }
-    }
-}
-
 pub struct ConvertWindow {
-    pub window: Arc<Window>,
-    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
-    pal: Pal,
-    acrylic: bool,
-    semibold: Option<Arc<Text>>,
-    bg: Option<Pixmap>,
-    canvas: Option<Pixmap>,
+    pub(crate) base: PanelBase,
     list_layer: Option<Pixmap>,
-    pub(crate) frames: crate::settings::FrameClock,
-    pub(crate) opening: Option<crate::settings::Opening>,
-    icon: Option<(u32, Pixmap)>,
     pub animation: bool,
     other: Page,
     pub files: Vec<FileRow>,
     listed: HashSet<Vec<u16>>,
     pub params: Params,
     pub out_dir: Option<PathBuf>,
-    pub template: LineEdit,
+    editors: [LineEdit; 4],
     pub exists: IfExists,
     pub delete_original: bool,
     pub threads: usize,
     pub resize_on: bool,
     pub resize_mode: u8,
-    pub f_percent: LineEdit,
-    pub f_w: LineEdit,
-    pub f_h: LineEdit,
     pub filter: ResizeFilter,
     pub scroll: f32,
     pub hover: Option<Wd>,
     pub drag: Option<Wd>,
     pub focus: Option<Wd>,
-    pub mods: ModifiersState,
-    pub cursor: (f32, f32),
     pub progress: Option<Arc<Progress>>,
     pub status: Option<(String, bool)>,
     pub dropped: Vec<PathBuf>,
-    hovers: Vec<(Wd, Tween, f32)>,
-    anims: Vec<(Wd, Tween, f32)>,
+    hovers: HoverFades<Wd>,
+    anims: Vec<(Wd, Tween)>,
     pub(crate) presses: Presses<Wd>,
-    bar: Option<(usize, Tween, f32)>,
-    est: Estimating,
+    bar: Option<(usize, Tween)>,
+    est: Option<EstimateJob>,
     body: Option<Pixmap>,
     fixed: Option<Pixmap>,
     xfade: Option<Xfade>,
     page_alpha: f32,
-    desc_fx: crate::settings::DescFx<&'static str>,
+    desc_fx: DescFx<&'static str>,
     desc_page: Option<bool>,
 }
 
-pub fn kind_blurb(k: Kind, animation: bool) -> &'static str {
-    match k {
-        Kind::Png => "Lossless; universal compatibility",
-        Kind::Jpeg => "Lossy; best suited to photographs",
-        Kind::Webp if animation => "Animated; far smaller than GIF, with full colour and transparency",
-        Kind::Webp => "Lossy or lossless; efficient for the web",
-        Kind::Gif => "Plays everywhere; up to 256 colours per frame",
-        Kind::Ico => "Windows icon, up to 256 \u{d7} 256 px",
+impl std::ops::Deref for ConvertWindow {
+    type Target = PanelBase;
+    fn deref(&self) -> &PanelBase {
+        &self.base
+    }
+}
+
+impl std::ops::DerefMut for ConvertWindow {
+    fn deref_mut(&mut self) -> &mut PanelBase {
+        &mut self.base
     }
 }
 
@@ -354,49 +370,30 @@ pub(crate) type Looked = Vec<(PathBuf, Option<Facts>)>;
 
 pub(crate) fn look_up(paths: Vec<PathBuf>) -> Looked {
     let mut seen = HashSet::new();
-    paths.into_iter().filter(|p| seen.insert(list_key(p))).take(MAX_FILES + 1).map(|p| {
-        let facts = file_facts(&p);
-        (p, facts)
-    }).collect()
-}
-
-fn file_facts(path: &Path) -> Option<Facts> {
-    use std::io::Seek;
-    let len = match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => m.len(),
-        Ok(_) => return None,
-        Err(_) => return Some((0, false, None)),
-    };
-    let Ok(f) = std::fs::File::open(path) else {
-        return Some((len, false, None));
-    };
-    let mut r = std::io::BufReader::new(f);
-    let animated = crate::anim::animated_in(&mut r);
-    let back = r.stream_position().ok().and_then(|at| r.seek_relative(-(at as i64)).ok());
-    Some((len, animated, back.and_then(|()| picture_size(r, path))))
-}
-
-fn take_new(looked: Looked, listed: &mut HashSet<Vec<u16>>, mut room: usize) -> (Vec<(PathBuf, Facts)>, bool) {
-    let mut found = Vec::new();
-    for (p, facts) in looked {
-        let key = list_key(&p);
-        if listed.contains(&key) {
-            continue;
-        }
-        if room == 0 {
-            return (found, true);
-        }
-        if let Some(facts) = facts {
-            listed.insert(key);
-            found.push((p, facts));
-            room -= 1;
-        }
-    }
-    (found, false)
+    paths
+        .into_iter()
+        .filter(|p| seen.insert(list_key(p)))
+        .take(MAX_FILES + 1)
+        .map(|p| {
+            let facts = match std::fs::metadata(&p) {
+                Ok(m) if m.is_file() => match std::fs::File::open(&p) {
+                    Ok(f) => {
+                        let mut r = std::io::BufReader::new(f);
+                        let animated = crate::anim::animated_in(&mut r);
+                        let back = r.stream_position().ok().and_then(|at| r.seek_relative(-(at as i64)).ok());
+                        Some((m.len(), animated, back.and_then(|()| picture_size(r, &p))))
+                    }
+                    Err(_) => Some((m.len(), false, None)),
+                },
+                Ok(_) => None,
+                Err(_) => Some((0, false, None)),
+            };
+            (p, facts)
+        })
+        .collect()
 }
 
 fn list_key(p: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
     let mut key = Vec::new();
     for c in char::decode_utf16(p.as_os_str().encode_wide()) {
         match c {
@@ -421,78 +418,13 @@ fn list_key(p: &Path) -> Vec<u16> {
     key
 }
 
-fn picture_size<R: std::io::BufRead + std::io::Seek>(mut r: R, path: &Path) -> Option<(u32, u32)> {
-    use image::{ImageFormat, ImageReader};
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let named = ImageFormat::from_path(path).ok();
-        let head = r.fill_buf().ok()?;
-        let guessed = image::guess_format(&head[..head.len().min(16)]).ok();
-        if head.starts_with(&[0xFF, 0xD8]) && (named == Some(ImageFormat::Jpeg) || guessed == Some(ImageFormat::Jpeg)) {
-            return jpeg_size(&mut r);
-        }
-        if guessed == Some(ImageFormat::Ico) || head.starts_with(&[0, 0, 1, 0]) {
-            return crate::convert::ico_size(&mut r);
-        }
-        if head.len() >= 30 && head.starts_with(b"RIFF") && &head[8..16] == b"WEBPVP8X" {
-            let w = 1 + u32::from_le_bytes([head[24], head[25], head[26], 0]);
-            let h = 1 + u32::from_le_bytes([head[27], head[28], head[29], 0]);
-            return w.checked_mul(h).map(|_| (w, h));
-        }
-        let format = guessed.or(named)?;
-        if format == ImageFormat::Png {
-            return crate::convert::png_size(r);
-        }
-        if format == ImageFormat::Tiff {
-            return crate::convert::tiff_size(&mut r);
-        }
-        crate::convert::image_format_allowed(Some(format)).then(|| ImageReader::with_format(r, format).into_dimensions().ok()).flatten()
-    }))
-    .ok()
-    .flatten()
+fn picture_size<R: BufRead + Seek>(r: R, path: &Path) -> Option<(u32, u32)> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| image_dimensions(r, path))).ok().flatten()
 }
 
-fn jpeg_size<R: std::io::Read + std::io::Seek>(r: &mut R) -> Option<(u32, u32)> {
-    let mut left: u32 = 64 * 1024;
-    let mut reach: u64 = 16 << 20;
-    let mut byte = |r: &mut R| {
-        left = left.checked_sub(1)?;
-        let mut b = [0u8];
-        r.read_exact(&mut b).ok().map(|()| b[0])
-    };
-    if (byte(r)?, byte(r)?) != (0xFF, 0xD8) {
-        return None;
-    }
-    let mut last = 0;
-    loop {
-        let mut m = byte(r)?;
-        if (m == 0xFF || m == 0) && last == 0xFF {
-            while m == 0xFF || m == 0 {
-                last = m;
-                m = byte(r)?;
-            }
-        }
-        if last == 0xFF {
-            match m {
-                0xC0..=0xC2 => {
-                    let mut f = [0u8; 8];
-                    r.read_exact(&mut f).ok()?;
-                    let [l0, l1, bits, h0, h1, w0, w1, parts] = f;
-                    let (h, w) = (u16::from_be_bytes([h0, h1]), u16::from_be_bytes([w0, w1]));
-                    let fits = parts > 0 && u16::from_be_bytes([l0, l1]) == 8 + 3 * u16::from(parts);
-                    return (bits == 8 && w > 0 && h > 0 && fits).then_some((w.into(), h.into()));
-                }
-                0xCC | 0xD9 | 0xDA | 0xDC => return None,
-                _ => {
-                    let len = u16::from_be_bytes([byte(r)?, byte(r)?]);
-                    if len < 2 {
-                        return None;
-                    }
-                    reach = reach.checked_sub(u64::from(len) - 2)?;
-                    r.seek_relative(i64::from(len) - 2).ok()?;
-                }
-            }
-        }
-        last = m;
+fn unlist(listed: &mut HashSet<Vec<u16>>, src: &Source) {
+    if let Source::File(p) = src {
+        listed.remove(&list_key(p));
     }
 }
 
@@ -500,42 +432,8 @@ fn slider_track(rect: [f32; 4], s: f32) -> (f32, f32) {
     (rect[0] + (SLIDER_LABEL_W + SLIDER_GAP) * s, rect[0] + rect[2] - SLIDER_MARGIN * s)
 }
 
-fn slider_pos(rect: [f32; 4], s: f32, x: f32) -> f32 {
-    let (t0, t1) = slider_track(rect, s);
-    ((x - t0) / (t1 - t0)).clamp(0.0, 1.0)
-}
-
 fn seg_at(x: f32, rect: [f32; 4], n: usize) -> usize {
     ((x - rect[0]) / rect[2].max(1.0) * n as f32).floor().clamp(0.0, n.saturating_sub(1) as f32) as usize
-}
-
-fn remove_rect(list: [f32; 4], i: usize, scroll: f32) -> Option<[f32; 4]> {
-    let y = list[1] + i as f32 * FILE_ROW_H - scroll + 9.0;
-    let (top, bottom) = (y.max(list[1]), (y + 24.0).min(list[1] + list[3]));
-    (bottom > top).then_some([list[0] + list[2] - 30.0, top, 24.0, bottom - top])
-}
-
-fn adopt(rows: &mut [FileRow], outcomes: &[Option<crate::convert::Outcome>]) {
-    for row in rows.iter_mut().filter(|r| matches!(r.status, Status::Waiting)) {
-        let Some(Some(o)) = row.slot.and_then(|s| outcomes.get(s)) else {
-            continue;
-        };
-        row.status = match o {
-            crate::convert::Outcome::Done(p) => Status::Done(p.clone()),
-            crate::convert::Outcome::Kept(p, why) => Status::Kept(p.clone(), why),
-            crate::convert::Outcome::Skipped => Status::Skipped,
-            crate::convert::Outcome::Failed(e) => Status::Failed(crate::failmsg::plain(e)),
-        };
-    }
-}
-
-fn converted(st: &Status) -> bool {
-    matches!(st, Status::Done(_) | Status::Kept(..))
-}
-
-fn tally(rows: &[FileRow]) -> (usize, usize, usize) {
-    let count = |is: fn(&Status) -> bool| rows.iter().filter(|f| is(&f.status)).count();
-    (count(converted), count(|st| matches!(st, Status::Skipped)), count(|st| matches!(st, Status::Failed(_))))
 }
 
 fn batch_line(total: usize, finished: usize, ended: bool, cancelling: bool, (done, skipped, failed): (usize, usize, usize)) -> String {
@@ -561,63 +459,32 @@ fn batch_line(total: usize, finished: usize, ended: bool, cancelling: bool, (don
 const EFFORT_RANGE: (i32, i32) = (0, 6);
 
 impl ConvertWindow {
-    pub fn new(el: &ActiveEventLoop, dark: bool) -> Result<Self> {
-        let window = Arc::new(
-            el.create_window(
-                crate::app_window_attributes()
-                    .with_title("Snipping")
-                    .with_inner_size(LogicalSize::new(W as f64, H as f64))
-                    .with_resizable(false)
-                    .with_decorations(false)
-                    .with_undecorated_shadow(true)
-                    .with_maximized(false)
-                    .with_visible(false),
-            )?,
-        );
-        crate::set_window_class_icon(&window);
-        round_corners(&window);
-        let acrylic = enable_acrylic(&window, dark);
-        center_on_cursor_monitor(el, &window);
-        let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    pub fn new(el: &ActiveEventLoop, dark: bool, prefs: &ConvertPrefs) -> Result<Self> {
+        let base = PanelBase::new(el, W, H, dark)?;
         Ok(Self {
-            window,
-            surface,
-            pal: Pal::new(dark),
-            acrylic,
-            semibold: Text::load_semibold(),
-            bg: None,
-            canvas: None,
+            base,
             list_layer: None,
-            frames: Default::default(),
-            opening: None,
-            icon: None,
             animation: false,
-            other: Page::new(true),
+            other: Page { files: Vec::new(), params: prefs.anim.clone(), scroll: 0.0, progress: None, status: None },
             files: Vec::new(),
             listed: HashSet::new(),
-            params: crate::convert_prefs::default_params(false),
-            out_dir: None,
-            template: LineEdit::new("{name}"),
-            exists: IfExists::Rename,
+            params: prefs.params.clone(),
+            out_dir: prefs.out_dir.clone(),
+            editors: edit_fields(prefs),
+            exists: prefs.exists,
             delete_original: false,
-            threads: crate::par::workers(),
-            resize_on: false,
-            resize_mode: 0,
-            f_percent: LineEdit::new("50"),
-            f_w: LineEdit::new("1920"),
-            f_h: LineEdit::new("1080"),
-            filter: ResizeFilter::Lanczos,
+            threads: prefs.threads,
+            resize_on: prefs.resize_on,
+            resize_mode: prefs.resize_mode,
+            filter: prefs.filter,
             scroll: 0.0,
             hover: None,
             drag: None,
             focus: None,
-            mods: ModifiersState::empty(),
-            cursor: (0.0, 0.0),
             progress: None,
             status: None,
             dropped: Vec::new(),
-            hovers: Vec::new(),
+            hovers: HoverFades::new(),
             anims: Vec::new(),
             presses: Presses::new(),
             bar: None,
@@ -625,23 +492,10 @@ impl ConvertWindow {
             fixed: None,
             xfade: None,
             page_alpha: 1.0,
-            desc_fx: crate::settings::DescFx::new(),
+            desc_fx: DescFx::new(),
             desc_page: None,
-            est: Estimating::default(),
+            est: None,
         })
-    }
-
-    pub fn id(&self) -> WindowId {
-        self.window.id()
-    }
-
-    pub fn show(&self) {
-        self.window.set_visible(true);
-        strip_caption_buttons(&self.window);
-    }
-
-    fn scale(&self) -> f32 {
-        self.window.scale_factor() as f32
     }
 
     pub fn running(&self) -> bool {
@@ -650,9 +504,22 @@ impl ConvertWindow {
 
     pub fn add_looked(&mut self, looked: Looked) {
         let (mut on_show, mut on_other) = (0, 0);
-        let room = MAX_FILES.saturating_sub(self.files.len() + self.other.files.len());
-        let (found, full) = take_new(looked, &mut self.listed, room);
-        for (p, (size, animated, dims)) in found {
+        let mut room = MAX_FILES.saturating_sub(self.files.len() + self.other.files.len());
+        let mut full = false;
+        for (p, facts) in looked {
+            let Some((size, animated, dims)) = facts else {
+                continue;
+            };
+            let key = list_key(&p);
+            if self.listed.contains(&key) {
+                continue;
+            }
+            if room == 0 {
+                full = true;
+                break;
+            }
+            self.listed.insert(key);
+            room -= 1;
             let mut info = match dims {
                 Some((w, h)) => format!("{w} x {h}  \u{b7}  {}", human_size(size)),
                 None => human_size(size),
@@ -671,7 +538,7 @@ impl ConvertWindow {
             }
         }
         if on_other > 0 && on_show == 0 && !self.running() {
-            self.settle();
+            self.xfade = None;
             self.swap_page();
         }
         if full {
@@ -684,34 +551,31 @@ impl ConvertWindow {
             return;
         }
         self.animation = !self.animation;
-        std::mem::swap(&mut self.files, &mut self.other.files);
-        std::mem::swap(&mut self.params, &mut self.other.params);
-        std::mem::swap(&mut self.scroll, &mut self.other.scroll);
-        std::mem::swap(&mut self.progress, &mut self.other.progress);
-        std::mem::swap(&mut self.status, &mut self.other.status);
+        swap(&mut self.files, &mut self.other.files);
+        swap(&mut self.params, &mut self.other.params);
+        swap(&mut self.scroll, &mut self.other.scroll);
+        swap(&mut self.progress, &mut self.other.progress);
+        swap(&mut self.status, &mut self.other.status);
         self.focus = None;
         self.drag = None;
         self.anims.retain(|a| a.0 == Wd::Page);
-        let seen = self.page_alpha;
         let now = Instant::now();
         let (to, s) = (usize::from(self.animation), self.scale());
-        if let Some(xf) = self.xfade.as_mut().filter(|xf| xf.cache.is_some() && !xf.over(now) && crate::settings::animations_on()) {
-            xf.restart(now, s, to);
-            if let Some(page) = xf.cache.as_mut().and_then(|c| c.page.as_mut()) {
-                page.2 = to;
+        if let Some(xf) = self.xfade.as_mut().filter(|xf| xf.new.is_some() && !xf.over(now) && animations_on()) {
+            if let Some(new) = xf.new.take()
+                && let Some(mut shown) = Pixmap::new(xf.old.width(), xf.old.height())
+            {
+                let (fade_in, rise) = xf.look(now);
+                xf.composite(&mut shown, &new, fade_in, rise, s);
+                (xf.old, xf.base, xf.t0, xf.seen) = (shown, None, now, 1.0);
+                if let Some(p) = &mut xf.page {
+                    p.2 = to;
+                }
             }
         } else {
-            self.xfade = self.body.clone().filter(|_| crate::settings::animations_on()).map(|old| Xfade::new(old, now, seen, self.list_layer.clone()));
+            self.xfade = self.body.as_ref().filter(|_| animations_on()).cloned().map(|old| Xfade::new(old, now, self.page_alpha));
         }
         self.window.request_redraw();
-    }
-
-    fn settle(&mut self) {
-        self.xfade = None;
-    }
-
-    fn counts(&self) -> (usize, usize) {
-        if self.animation { (self.other.files.len(), self.files.len()) } else { (self.files.len(), self.other.files.len()) }
     }
 
     pub fn add_pixels(&mut self, rgba: Arc<Vec<u8>>, w: u32, h: u32, name: String, dir: Option<PathBuf>) {
@@ -719,7 +583,7 @@ impl ConvertWindow {
         let row = FileRow { src: Source::Pixels { rgba, w, h, name: name.clone(), dir }, name, info, status: Status::Waiting, slot: None };
         if self.animation {
             self.other.files.push(row);
-            self.settle();
+            self.xfade = None;
             self.swap_page();
         } else {
             self.files.push(row);
@@ -736,20 +600,12 @@ impl ConvertWindow {
         }
     }
 
-    pub fn slider_value(&self, wd: Wd) -> i32 {
-        match wd {
-            Wd::Quality => self.params.quality as i32,
-            Wd::Effort => self.params.effort as i32,
-            Wd::GifSpeed => self.params.gif_speed as i32,
-            Wd::Threads => self.threads as i32,
-            _ => 0,
-        }
-    }
-
-    pub fn set_slider(&mut self, wd: Wd, v: i32) {
-        self.settle();
+    pub fn slider_from_x(&mut self, wd: Wd, rect: [f32; 4], x: f32) {
         let (lo, hi) = self.range_of(wd);
-        let v = v.clamp(lo, hi);
+        let (t0, t1) = slider_track(rect, 1.0);
+        let t = ((x / self.scale() - t0) / (t1 - t0)).clamp(0.0, 1.0);
+        let v = (lo + (t * (hi - lo) as f32).round() as i32).clamp(lo, hi);
+        self.xfade = None;
         match wd {
             Wd::Quality => self.params.quality = v as u8,
             Wd::Effort => self.params.effort = v as u8,
@@ -759,244 +615,184 @@ impl ConvertWindow {
         }
     }
 
-    pub fn slider_from_x(&mut self, wd: Wd, rect: [f32; 4], x: f32) {
-        let s = self.scale();
-        let (lo, hi) = self.range_of(wd);
-        let t = slider_pos(rect, 1.0, x / s);
-        self.set_slider(wd, lo + (t * (hi - lo) as f32).round() as i32);
+    fn estimate_params(&self) -> Option<Params> {
+        if self.animation || self.files.is_empty() || !(self.params.kind.has_quality() || self.params.kind.has_lossless_switch()) {
+            return None;
+        }
+        self.draft().ok().map(|(params, _)| params)
     }
 
     pub fn estimate_wanted(&mut self) -> Option<(u64, Source, Params)> {
-        let first = self.files.first()?;
-        if self.animation || self.drag.is_some() || self.running() || self.est.busy || !(self.params.kind.has_quality() || self.params.kind.has_lossless_switch()) {
+        if self.drag.is_some() || self.running() {
             return None;
         }
-        let (params, _) = self.build().ok()?;
-        let id = match &first.src {
-            Source::File(p) => p.to_string_lossy().into_owned(),
-            Source::Pixels { rgba, .. } => format!("pixels {:p}", Arc::as_ptr(rgba)),
-        };
-        if self.est.key.as_ref().is_some_and(|(i, p)| *i == id && *p == params) {
+        let params = self.estimate_params()?;
+        if self.est.as_ref().is_some_and(|job| job.value.is_none() || job.params == params) {
             return None;
         }
-        let round = self.est.begin((id, params.clone()));
+        let src = self.files.first()?.src.clone();
+        static ROUND: AtomicU64 = AtomicU64::new(0);
+        let round = ROUND.fetch_add(1, Ordering::Relaxed) + 1;
+        self.est = Some(EstimateJob { params: params.clone(), round, value: None });
         self.window.request_redraw();
-        Some((round, first.src.clone(), params))
+        Some((round, src, params))
     }
 
-    pub fn set_estimate(&mut self, round: u64, res: Result<crate::convert::Estimate, String>) {
-        self.est.end(round, res);
+    pub fn set_estimate(&mut self, round: u64, res: Result<Estimate, String>) {
+        if let Some(job) = &mut self.est
+            && round == job.round
+        {
+            job.value = Some(res);
+        }
         self.window.request_redraw();
     }
 
-    fn estimate_text(&self) -> Option<String> {
-        if self.animation {
-            return None;
-        }
-        self.est.key.as_ref()?;
-        Some(match &self.est.value {
-            None => "Measuring on the first picture\u{2026}".to_string(),
-            Some(Err(_)) => "Couldn't measure this picture".to_string(),
-            Some(Ok(e)) => {
-                let mut s = human_size(e.bytes);
-                if let Some(o) = e.original.filter(|o| *o > 0) {
-                    s += &format!(" ({}% of the original)", (e.bytes * 100 + o / 2) / o);
-                }
-                match e.psnr {
-                    None => s += " \u{b7} identical pixels",
-                    Some(db) => s += &format!(" \u{b7} {db:.1} dB"),
-                }
-                s
-            }
-        })
-    }
-
-    fn slider_ctl(&self, wd: Wd, label: String) -> Ctl {
+    fn slider_ctl(&self, wd: Wd) -> Ctl {
         let (lo, hi) = self.range_of(wd);
-        let t = (self.slider_value(wd) - lo) as f32 / (hi - lo).max(1) as f32;
-        Ctl::Slider(t, label, false)
+        let val = match wd {
+            Wd::Quality => self.params.quality as i32,
+            Wd::Effort => self.params.effort as i32,
+            Wd::GifSpeed => self.params.gif_speed as i32,
+            Wd::Threads => self.threads as i32,
+            _ => 0,
+        };
+        Ctl::Slider((val - lo) as f32 / (hi - lo).max(1) as f32, val.to_string(), false)
     }
 
     pub fn set_kind(&mut self, k: Kind) {
-        self.settle();
-        let old = self.params.clone();
-        self.params = Params::new(k);
-        self.params.resize = old.resize;
-        self.params.background = old.background;
-        self.params.animation = old.animation;
+        self.xfade = None;
+        self.params = Params { resize: self.params.resize, background: self.params.background, animation: self.params.animation, ..Params::new(k) };
     }
 
     pub fn layout(&self, t: &Text) -> Layout {
-        let mut lay = Layout { cards: Vec::new(), rows: Vec::new(), items: Vec::new(), heads: Vec::new(), list: [0.0; 4] };
-        lay.items.push(Placed { id: Wd::Close, rect: [W - 40.0, 6.0, 28.0, 28.0], ctl: Ctl::Chip(String::new()) });
-        let px = 12.0;
-        let card_h = BOTTOM_Y - 14.0 - TOP;
-        lay.cards.push([LEFT_X, TOP, LEFT_W, card_h]);
-        lay.heads.push((LEFT_X + 14.0, TOP + 11.0, "Files".to_string()));
-        let (add_w, clear_w) = (t.measure("Add\u{2026}", px) + 22.0, 54.0);
-        let btn_y = TOP + 8.0;
-        lay.items.push(Placed { id: Wd::Clear, rect: [LEFT_X + LEFT_W - 12.0 - clear_w, btn_y, clear_w, 24.0], ctl: Ctl::Chip("Clear".into()) });
-        lay.items.push(Placed { id: Wd::AddFiles, rect: [LEFT_X + LEFT_W - 12.0 - clear_w - 8.0 - add_w, btn_y, add_w, 24.0], ctl: Ctl::Chip("Add\u{2026}".into()) });
-        let (pics, anims) = self.counts();
-        let tab = |n: usize, name: &str| {
-            if n > 0 { format!("{name}  {n}") } else { name.to_string() }
-        };
-        lay.items.push(Placed {
-            id: Wd::Page,
-            rect: [LEFT_X + 12.0, TOP + 40.0, LEFT_W - 24.0, 26.0],
-            ctl: Ctl::Seg(vec![tab(pics, "Pictures"), tab(anims, "Animations")], usize::from(self.animation)),
-        });
-        lay.list = [LEFT_X + 6.0, TOP + LIST_TOP, LEFT_W - 12.0, card_h - LIST_TOP - 6.0];
+        let mut lay = Layout::default();
+        let rc = [W - 40.0, 6.0, 28.0, 28.0];
+        lay.place(Wd::Close, rc, Ctl::Chip(String::new()));
+        let (px, ch) = (12.0, BOTTOM_Y - 14.0 - TOP);
+        lay.cards.push([LEFT_X, TOP, LEFT_W, ch]);
+        lay.heads.push((LEFT_X + 14.0, TOP + 11.0, "Files".into()));
+        let (add_w, clr_w, by, right) = (t.measure("Add\u{2026}", px) + 22.0, 54.0, TOP + 8.0, LEFT_X + LEFT_W - 12.0);
+        let r_clear = [right - clr_w, by, clr_w, 24.0];
+        let r_add = [right - clr_w - 8.0 - add_w, by, add_w, 24.0];
+        lay.place(Wd::Clear, r_clear, Ctl::Chip("Clear".into()));
+        lay.place(Wd::AddFiles, r_add, Ctl::Chip("Add\u{2026}".into()));
+        let (pics, anims) = if self.animation { (self.other.files.len(), self.files.len()) } else { (self.files.len(), self.other.files.len()) };
+        let tab = |n, name: &str| if n > 0 { format!("{name}  {n}") } else { name.into() };
+        let tabs = Ctl::Seg(vec![tab(pics, "Pictures"), tab(anims, "Animations")], usize::from(self.animation));
+        let pr = [LEFT_X + 12.0, TOP + 40.0, LEFT_W - 24.0, 26.0];
+        lay.place(Wd::Page, pr, tabs);
+        let lh = ch - LIST_TOP - 6.0;
+        lay.list = [LEFT_X + 6.0, TOP + LIST_TOP, LEFT_W - 12.0, lh];
+        let [lx, ly, lw, lh] = lay.list;
         let running = self.running();
         if !running {
             for i in 0..self.files.len() {
-                if let Some(rect) = remove_rect(lay.list, i, self.scroll) {
-                    lay.items.push(Placed { id: Wd::Remove(i), rect, ctl: Ctl::Chip("x".into()) });
+                let y = ly + i as f32 * FILE_ROW_H - self.scroll + 9.0;
+                let (top, bot) = (y.max(ly), (y + 24.0).min(ly + lh));
+                if bot > top {
+                    let r = [lx + lw - 30.0, top, 24.0, bot - top];
+                    lay.place(Wd::Remove(i), r, Ctl::Chip("x".into()));
                 }
             }
         }
+        let (mut y, p) = (TOP, &self.params);
+        let (k, kl) = (p.kind, p.kind.label());
+        let dw = |lbl: &str| t.measure(lbl, px) + 46.0;
+        let sl = |k| self.slider_ctl(k);
+        let sg = |ls: &[&str], sel| Ctl::Seg(ls.iter().map(|l| l.to_string()).collect(), sel);
 
-        let mut y = TOP;
-        let p = &self.params;
-        let k = p.kind;
-        let section = |lay: &mut Layout, y: &mut f32, rows: Vec<OptionRow>| {
-            let h = rows.len() as f32 * ROW_H;
-            lay.cards.push([RIGHT_X, *y, RIGHT_W, h]);
-            for (i, (title, desc, ctls)) in rows.into_iter().enumerate() {
-                let ry = *y + i as f32 * ROW_H;
-                lay.rows.push(RowText { x: RIGHT_X + 14.0, y: ry, h: ROW_H, title, desc });
-                let mut right = RIGHT_X + RIGHT_W - 14.0;
-                for (id, ctl, w) in ctls {
-                    let (ch, cy) = match &ctl {
-                        Ctl::Switch(_) => (20.0, ry + (ROW_H - 20.0) / 2.0),
-                        Ctl::Field => (26.0, ry + (ROW_H - 26.0) / 2.0),
-                        _ => (24.0, ry + (ROW_H - 24.0) / 2.0),
-                    };
-                    lay.items.push(Placed { id, rect: [right - w, cy, w, ch], ctl });
-                    right -= w + 8.0;
-                }
-            }
-            *y += h + 12.0;
+        lay.card(y);
+        let blurb = match k {
+            Kind::Png => "Lossless; universal compatibility",
+            Kind::Jpeg => "Lossy; best suited to photographs",
+            Kind::Webp if self.animation => "Animated; far smaller than GIF, with full colour and transparency",
+            Kind::Webp => "Lossy or lossless; efficient for the web",
+            Kind::Gif => "Plays everywhere; up to 256 colours per frame",
+            Kind::Ico => "Windows icon, up to 256 \u{d7} 256 px",
         };
-        let chip_w = |s: &str| t.measure(s, px) + 30.0;
-
-        let mut fmt: Vec<OptionRow> = Vec::new();
-        fmt.push(("Format", kind_blurb(k, self.animation).to_string(), vec![(Wd::Format, Ctl::Drop(k.label().to_string()), chip_w(k.label()) + 16.0)]));
+        let (fmt_ctl, fmt_w) = (Ctl::Drop(kl.into()), dw(kl));
+        lay.option("Format", blurb, Wd::Format, fmt_ctl, fmt_w);
         if k.has_lossless_switch() {
-            let desc = if p.lossless { "Identical pixels, larger file" } else { "Smaller file, a little loss" };
-            fmt.push(("Lossless", desc.to_string(), vec![(Wd::Lossless, Ctl::Switch(p.lossless), 34.0)]));
+            let d = ["Identical pixels, larger file", "Smaller file, a little loss"];
+            lay.sw("Lossless", p.lossless, d, Wd::Lossless);
         }
         if k.has_quality() {
-            let locked = k.has_lossless_switch() && p.lossless;
-            let sweet = if locked {
-                "Locked at Max while Lossless is on"
-            } else if k == Kind::Jpeg {
-                "Recommended: 85"
-            } else {
-                "Recommended: 80"
-            };
-            let sweet = match (self.files.is_empty(), self.estimate_text()) {
-                (false, Some(t)) => t,
-                _ => sweet.to_string(),
-            };
-            let ctl = if locked { Ctl::Slider(1.0, "Max".to_string(), true) } else { self.slider_ctl(Wd::Quality, p.quality.to_string()) };
-            fmt.push(("Quality", sweet, vec![(Wd::Quality, ctl, 200.0)]));
+            let lock = k.has_lossless_switch() && p.lossless;
+            let tip = if lock { "Locked at Max while Lossless is on" } else if k == Kind::Jpeg { "Recommended: 85" } else { "Recommended: 80" };
+            let d = self.est.as_ref().and_then(|e| self.estimate_params().and_then(|q| e.text(&q))).unwrap_or_else(|| tip.into());
+            let ctl = if lock { Ctl::Slider(1.0, "Max".into(), true) } else { sl(Wd::Quality) };
+            lay.option("Quality", d, Wd::Quality, ctl, 200.0);
         }
         if k.has_lossless_switch() {
-            let desc = "Higher values compress better but take longer";
-            fmt.push(("Effort", desc.to_string(), vec![(Wd::Effort, self.slider_ctl(Wd::Effort, p.effort.to_string()), 200.0)]));
+            let (d, ctl) = ("Higher values compress better but take longer", sl(Wd::Effort));
+            lay.option("Effort", d, Wd::Effort, ctl, 200.0);
         }
         if k == Kind::Png {
-            fmt.push((
-                "Compression",
-                "Higher levels reduce size at the cost of encoding time".to_string(),
-                vec![(
-                    Wd::Png,
-                    seg(
-                        &["Fast", "Default", "Best"],
-                        match p.png_level {
-                            PngLevel::Fast => 0,
-                            PngLevel::Default => 1,
-                            PngLevel::Best => 2,
-                        },
-                    ),
-                    168.0,
-                )],
-            ));
+            let lv = match p.png_level { PngLevel::Fast => 0, PngLevel::Default => 1, PngLevel::Best => 2 };
+            let ctl = sg(&["Fast", "Default", "Best"], lv);
+            let d = "Higher levels reduce size at the cost of encoding time";
+            lay.option("Compression", d, Wd::Png, ctl, 168.0);
         }
-        if crate::color::embeds(k) && !self.animation {
-            let desc = if p.keep_profile { "Keeps wide-gamut colours (Display P3, Adobe RGB)" } else { "Converts colours to sRGB" };
-            fmt.push(("Keep colour profile", desc.to_string(), vec![(Wd::Profile, Ctl::Switch(p.keep_profile), 34.0)]));
+        if embeds(k) && !self.animation {
+            let d = ["Keeps wide-gamut colours (Display P3, Adobe RGB)", "Converts colours to sRGB"];
+            lay.sw("Keep colour profile", p.keep_profile, d, Wd::Profile);
         }
-        if crate::deep::can_hold(k) && !self.animation {
-            let desc = if p.deep { "Keeps 10/16-bit depth. HDR is converted to SDR" } else { "Reduces to 8-bit. HDR is converted to SDR" };
-            fmt.push(("High bit depth", desc.to_string(), vec![(Wd::Deep, Ctl::Switch(p.deep), 34.0)]));
+        if can_hold(k) && !self.animation {
+            let d = ["Keeps 10/16-bit depth. HDR is converted to SDR", "Reduces to 8-bit. HDR is converted to SDR"];
+            lay.sw("High bit depth", p.deep, d, Wd::Deep);
         }
         if k == Kind::Gif {
-            fmt.push(("Palette search", "A slower search improves colour accuracy".to_string(), vec![(Wd::GifSpeed, self.slider_ctl(Wd::GifSpeed, p.gif_speed.to_string()), 200.0)]));
+            let (d, ctl) = ("A slower search improves colour accuracy", sl(Wd::GifSpeed));
+            lay.option("Palette search", d, Wd::GifSpeed, ctl, 200.0);
         }
-        section(&mut lay, &mut y, fmt);
+        lay.end_card(&mut y);
 
-        let resize_desc = if self.resize_on { "Scales each output image" } else { "Keeps the original size" };
-        let mut size_rows: Vec<OptionRow> = vec![("Resize", resize_desc.to_string(), vec![(Wd::Resize, Ctl::Switch(self.resize_on), 34.0)])];
+        lay.card(y);
+        let rd = ["Scales each output image", "Keeps the original size"];
+        lay.sw("Resize", self.resize_on, rd, Wd::Resize);
         if self.resize_on {
-            size_rows.push(("Mode", String::new(), vec![(Wd::RMode, seg(&["Percent", "Fit", "Exact"], self.resize_mode as usize), 186.0)]));
+            let ctl = sg(&["Percent", "Fit", "Exact"], self.resize_mode as usize);
+            lay.option("Mode", "", Wd::RMode, ctl, 186.0);
             if self.resize_mode == 0 {
-                size_rows.push(("Scale", "Percentage of the original dimensions".to_string(), vec![(Wd::FPercent, Ctl::Field, 84.0)]));
+                let d = "Percentage of the original dimensions";
+                lay.option("Scale", d, Wd::FPercent, Ctl::Field, 84.0);
             } else {
-                let desc = if self.resize_mode == 1 { "Fit within these dimensions, preserving aspect ratio" } else { "Output exactly these dimensions" };
-                size_rows.push(("Size", desc.to_string(), vec![(Wd::FH, Ctl::Field, 76.0), (Wd::FW, Ctl::Field, 76.0)]));
+                let d = if self.resize_mode == 1 { "Fit within these dimensions, preserving aspect ratio" } else { "Output exactly these dimensions" };
+                let fs = [(Wd::FH, Ctl::Field, 76.0), (Wd::FW, Ctl::Field, 76.0)];
+                lay.option_row("Size", d, fs);
             }
-            size_rows.push(("Filter", String::new(), vec![(Wd::RFilter, Ctl::Drop(filter_label(self.filter).to_string()), chip_w(filter_label(self.filter)) + 16.0)]));
+            let lbl = filter_label(self.filter);
+            let (c, w) = (Ctl::Drop(lbl.into()), dw(lbl));
+            lay.option("Filter", "", Wd::RFilter, c, w);
         }
-        section(&mut lay, &mut y, size_rows);
+        lay.end_card(&mut y);
 
-        let folder_desc = match &self.out_dir {
-            Some(d) => d.display().to_string(),
-            _ => "Same folder as each source file".to_string(),
-        };
-        let mut folder_ctls = vec![(Wd::Folder, seg(&["Source", "Custom"], usize::from(self.out_dir.is_some())), 120.0)];
-        if self.out_dir.is_some() {
-            folder_ctls.push((Wd::Choose, Ctl::Chip("Choose\u{2026}".into()), 76.0));
-        }
-        let delete_desc = if self.delete_original { "Moves the source file to the Recycle Bin" } else { "Keeps the source file" };
-        let out_rows: Vec<OptionRow> = vec![
-            ("Folder", folder_desc, folder_ctls),
-            ("File name", "Tokens: {name} {n} {w} {h} {date} {time}".to_string(), vec![(Wd::FTemplate, Ctl::Field, 170.0)]),
-            (
-                "If it exists",
-                String::new(),
-                vec![(
-                    Wd::Exists,
-                    seg(
-                        &["Rename", "Overwrite", "Skip"],
-                        match self.exists {
-                            IfExists::Rename => 0,
-                            IfExists::Overwrite => 1,
-                            IfExists::Skip => 2,
-                        },
-                    ),
-                    204.0,
-                )],
-            ),
-            ("Delete original", delete_desc.to_string(), vec![(Wd::DelOrig, Ctl::Switch(self.delete_original), 34.0)]),
-            ("Threads", "Number of files converted concurrently".to_string(), vec![(Wd::Threads, self.slider_ctl(Wd::Threads, self.threads.to_string()), 200.0)]),
-        ];
-        section(&mut lay, &mut y, out_rows);
+        lay.card(y);
+        let d = self.out_dir.as_ref().map_or_else(|| "Same folder as each source file".into(), |d| d.display().to_string());
+        let custom = self.out_dir.is_some();
+        let fol = (Wd::Folder, sg(&["Source", "Custom"], usize::from(custom)), 120.0);
+        let ch = custom.then(|| (Wd::Choose, Ctl::Chip("Choose\u{2026}".into()), 76.0));
+        lay.option_row("Folder", d, std::iter::once(fol).chain(ch));
+        let td = "Tokens: {name} {n} {w} {h} {date} {time}";
+        lay.option("File name", td, Wd::FTemplate, Ctl::Field, 170.0);
+        let ex = match self.exists { IfExists::Rename => 0, IfExists::Overwrite => 1, IfExists::Skip => 2 };
+        let ec = sg(&["Rename", "Overwrite", "Skip"], ex);
+        lay.option("If it exists", "", Wd::Exists, ec, 204.0);
+        let dd = ["Moves the source file to the Recycle Bin", "Keeps the source file"];
+        lay.sw("Delete original", self.delete_original, dd, Wd::DelOrig);
+        let (dt, ct) = ("Number of files converted concurrently", sl(Wd::Threads));
+        lay.option("Threads", dt, Wd::Threads, ct, 200.0);
+        lay.end_card(&mut y);
 
-        lay.items.push(Placed { id: Wd::Defaults, rect: [16.0, BOTTOM_Y + 14.0, 128.0, 28.0], ctl: Ctl::Button { label: "Restore defaults", primary: false, enabled: true } });
-        let go = Placed {
-            id: if running { Wd::Cancel } else { Wd::Convert },
-            rect: [W - 16.0 - 130.0, BOTTOM_Y + 8.0, 130.0, 36.0],
-            ctl: Ctl::Button { label: if running { "Cancel" } else { "Convert" }, primary: !running, enabled: running || !self.files.is_empty() },
-        };
-        lay.items.push(go);
-        if !running && self.files.iter().any(|f| converted(&f.status)) {
-            lay.items.push(Placed {
-                id: Wd::OpenFolder,
-                rect: [W - 16.0 - 130.0 - 8.0 - 104.0, BOTTOM_Y + 11.0, 104.0, 30.0],
-                ctl: Ctl::Button { label: "Open folder", primary: false, enabled: true },
-            });
+        let btn = |label, primary, enabled| Ctl::Button { label, primary, enabled };
+        let (act, lbl) = if running { (Wd::Cancel, "Cancel") } else { (Wd::Convert, "Convert") };
+        let c1 = btn("Restore defaults", false, true);
+        lay.place(Wd::Defaults, [16.0, BOTTOM_Y + 14.0, 128.0, 28.0], c1);
+        let c2 = btn(lbl, !running, running || !self.files.is_empty());
+        lay.place(act, [W - 146.0, BOTTOM_Y + 8.0, 130.0, 36.0], c2);
+        if !running && self.files.iter().any(|f| matches!(f.status, Status::Done(_) | Status::Kept(..))) {
+            let c3 = btn("Open folder", false, true);
+            lay.place(Wd::OpenFolder, [W - 258.0, BOTTOM_Y + 11.0, 104.0, 30.0], c3);
         }
         lay
     }
@@ -1009,48 +805,36 @@ impl ConvertWindow {
             .into_iter()
             .rev()
             .find(|p| lx >= p.rect[0] && lx < p.rect[0] + p.rect[2] && ly >= p.rect[1] && ly < p.rect[1] + p.rect[3])
-            .map(|p| (p.id, [p.rect[0] * s, p.rect[1] * s, p.rect[2] * s, p.rect[3] * s]))
-    }
-
-    pub fn in_title_bar(&self, y: f32) -> bool {
-        y < TITLE_H * self.scale() && self.hover != Some(Wd::Close)
+            .map(|p| (p.id, self.scale_rect(p.rect)))
     }
 
     pub fn click(&mut self, wd: Wd, rect: [f32; 4]) -> Option<Effect> {
         self.focus = None;
         if wd != Wd::Page {
-            self.settle();
+            self.xfade = None;
         }
         match wd {
             Wd::Close => return Some(Effect::Close),
             Wd::AddFiles => return Some(Effect::AddFiles),
-            Wd::Clear if !self.running() => {
+            Wd::Clear | Wd::Remove(_) if self.running() => {}
+            Wd::Clear => {
                 self.presses.clear();
-                for f in self.files.drain(..) {
-                    if let Source::File(p) = &f.src {
-                        self.listed.remove(&list_key(p));
-                    }
-                }
+                self.files.drain(..).for_each(|f| unlist(&mut self.listed, &f.src));
                 self.scroll = 0.0;
-                self.progress = None;
-                self.status = None;
+                if !self.animation { self.est = None; }
+                (self.progress, self.status) = (None, None);
             }
-            Wd::Remove(i) if i < self.files.len() && !self.running() => {
+            Wd::Remove(i) if i < self.files.len() => {
                 self.presses.clear();
-                if let Source::File(p) = &self.files.remove(i).src {
-                    self.listed.remove(&list_key(p));
-                }
+                let removed = self.files.remove(i);
+                unlist(&mut self.listed, &removed.src);
+                if i == 0 && !self.animation { self.est = None; }
                 self.scroll_by(0.0);
-                if self.files.is_empty() {
-                    self.progress = None;
-                }
+                if self.files.is_empty() { self.progress = None; }
             }
-            Wd::Clear | Wd::Remove(_) => {}
-            Wd::Page => {
-                if (seg_at(self.cursor.0, rect, 2) == 1) != self.animation {
-                    self.swap_page();
-                }
-            }
+            Wd::Remove(_) => {}
+            Wd::Page if (seg_at(self.cursor.0, rect, 2) == 1) != self.animation => self.swap_page(),
+            Wd::Page => {}
             Wd::Format => return Some(Effect::FormatMenu(rect)),
             Wd::RFilter => return Some(Effect::FilterMenu(rect)),
             Wd::Lossless => self.params.lossless = !self.params.lossless,
@@ -1059,675 +843,381 @@ impl ConvertWindow {
             Wd::Png => self.params.png_level = [PngLevel::Fast, PngLevel::Default, PngLevel::Best][seg_at(self.cursor.0, rect, 3)],
             Wd::Resize => self.resize_on = !self.resize_on,
             Wd::RMode => self.resize_mode = seg_at(self.cursor.0, rect, 3) as u8,
-            Wd::Folder => {
-                if seg_at(self.cursor.0, rect, 2) == 0 {
-                    self.out_dir = None;
-                } else if self.out_dir.is_none() {
-                    return Some(Effect::ChooseFolder);
-                }
-            }
+            Wd::Folder if seg_at(self.cursor.0, rect, 2) == 0 => self.out_dir = None,
+            Wd::Folder if self.out_dir.is_none() => return Some(Effect::ChooseFolder),
+            Wd::Folder => {}
             Wd::Choose => return Some(Effect::ChooseFolder),
             Wd::Exists => self.exists = [IfExists::Rename, IfExists::Overwrite, IfExists::Skip][seg_at(self.cursor.0, rect, 3)],
             Wd::DelOrig => self.delete_original = !self.delete_original,
             Wd::FPercent | Wd::FW | Wd::FH | Wd::FTemplate => {
                 self.focus = Some(wd);
                 if let Some(e) = self.editor_mut() {
-                    e.all = true;
-                    e.caret = e.text.len();
+                    (e.all, e.caret) = (true, e.text.len());
                 }
             }
             Wd::Quality if self.params.kind.has_lossless_switch() && self.params.lossless => {}
             Wd::Quality | Wd::Effort | Wd::GifSpeed | Wd::Threads => {
                 self.drag = Some(wd);
-                self.slider_from_x(wd, [rect[0] / self.scale(), rect[1] / self.scale(), rect[2] / self.scale(), rect[3] / self.scale()], self.cursor.0);
+                self.slider_from_x(wd, rect.map(|v| v / self.scale()), self.cursor.0);
             }
             Wd::Convert => return Some(Effect::Convert),
             Wd::Cancel => return Some(Effect::Cancel),
             Wd::OpenFolder => return Some(Effect::OpenFolder),
-            Wd::Defaults => self.reset_defaults(),
+            Wd::Defaults => {
+                let p = ConvertPrefs::default();
+                [self.params, self.other.params] = if self.animation { [p.anim.clone(), p.params.clone()] } else { [p.params.clone(), p.anim.clone()] };
+                (self.threads, self.editors, self.exists) = (p.threads, edit_fields(&p), p.exists);
+                (self.resize_on, self.resize_mode, self.filter, self.out_dir) = (p.resize_on, p.resize_mode, p.filter, p.out_dir);
+                (self.delete_original, self.status, self.focus) = (false, None, None);
+            }
         }
         None
     }
 
-    pub fn prefs(&self) -> crate::convert_prefs::ConvertPrefs {
+    pub fn prefs(&self) -> ConvertPrefs {
         let (pics, anims) = if self.animation { (&self.other.params, &self.params) } else { (&self.params, &self.other.params) };
-        crate::convert_prefs::ConvertPrefs {
+        let [template, percent, width, height] = self.editors.each_ref().map(|editor| editor.text.clone());
+        ConvertPrefs {
             params: pics.clone(),
             anim: anims.clone(),
             threads: self.threads,
-            template: self.template.text.clone(),
+            template,
             exists: self.exists,
             resize_on: self.resize_on,
             resize_mode: self.resize_mode,
-            percent: self.f_percent.text.clone(),
-            width: self.f_w.text.clone(),
-            height: self.f_h.text.clone(),
+            percent,
+            width,
+            height,
             filter: self.filter,
             out_dir: self.out_dir.clone(),
         }
     }
 
-    pub fn apply_prefs(&mut self, p: &crate::convert_prefs::ConvertPrefs) {
-        let (pics, anims) = (p.params.clone(), p.anim.clone());
-        (self.params, self.other.params) = if self.animation { (anims, pics) } else { (pics, anims) };
-        self.threads = p.threads;
-        self.template = LineEdit::new(&p.template);
-        self.exists = p.exists;
-        self.resize_on = p.resize_on;
-        self.resize_mode = p.resize_mode;
-        self.f_percent = LineEdit::new(&p.percent);
-        self.f_w = LineEdit::new(&p.width);
-        self.f_h = LineEdit::new(&p.height);
-        self.filter = p.filter;
-        self.out_dir = p.out_dir.clone();
-    }
-
-    pub fn reset_defaults(&mut self) {
-        self.params = crate::convert_prefs::default_params(self.animation);
-        self.other.params = crate::convert_prefs::default_params(!self.animation);
-        self.out_dir = None;
-        self.template = LineEdit::new("{name}");
-        self.exists = IfExists::Rename;
-        self.delete_original = false;
-        self.threads = crate::par::workers();
-        self.resize_on = false;
-        self.resize_mode = 0;
-        self.f_percent = LineEdit::new("50");
-        self.f_w = LineEdit::new("1920");
-        self.f_h = LineEdit::new("1080");
-        self.filter = ResizeFilter::Lanczos;
-        self.status = None;
-        self.focus = None;
-    }
-
     pub fn editor_mut(&mut self) -> Option<&mut LineEdit> {
-        match self.focus? {
-            Wd::FPercent => Some(&mut self.f_percent),
-            Wd::FW => Some(&mut self.f_w),
-            Wd::FH => Some(&mut self.f_h),
-            Wd::FTemplate => Some(&mut self.template),
-            _ => None,
-        }
+        let f = self.focus?;
+        Some(&mut self.editors[EDITORS.iter().position(|&field| field == f)?])
+    }
+
+    fn draft(&self) -> Result<(Params, &str), &'static str> {
+        draft(&self.params, &self.editors, self.resize_on, self.resize_mode, self.filter)
     }
 
     pub fn build(&self) -> Result<(Params, Output), String> {
-        let mut p = self.params.clone();
-        if self.resize_on {
-            let num = |e: &LineEdit, what: &str| e.text.trim().parse::<f32>().ok().filter(|v| *v >= 1.0 && *v <= 65535.0).ok_or_else(|| format!("Enter a {what} between 1 and 65535"));
-            let mode = match self.resize_mode {
-                0 => ResizeMode::Percent(num(&self.f_percent, "percentage")?),
-                1 => ResizeMode::Fit(num(&self.f_w, "width")? as u32, num(&self.f_h, "height")? as u32),
-                _ => ResizeMode::Exact(num(&self.f_w, "width")? as u32, num(&self.f_h, "height")? as u32),
-            };
-            p.resize = Some((mode, self.filter));
-        } else {
-            p.resize = None;
-        }
-        let template = self.template.text.trim();
-        if template.is_empty() {
-            return Err("The file name can't be empty".into());
-        }
+        let (p, template) = self.draft()?;
         let out = Output { dir: self.out_dir.clone(), template: template.to_string(), if_exists: self.exists, delete_original: self.delete_original };
         Ok((p, out))
     }
 
-    pub fn sync_progress(&mut self) {
-        let Some(pr) = &self.progress else { return };
-        let Ok(outcomes) = pr.outcomes.lock() else {
-            return;
-        };
-        adopt(&mut self.files, &outcomes);
+    fn hv(&self, wd: Wd, now: Instant) -> f32 {
+        self.hovers.value(&wd, now)
     }
 
-    fn hv(&self, wd: Wd, now: Instant) -> f32 {
-        self.hovers.iter().find(|a| a.0 == wd).map_or(0.0, |a| a.1.value(now, HOVER_MS, EASE_OUT))
+    fn draw_seg_ctl(&self, pix: &mut Pixmap, r: [f32; 4], (labels, v): (&[String], f32), id: Wd, now: Instant, semibold: &Text) {
+        let s = self.scale();
+        let (hv, pr) = (self.hv(id, now), self.presses.value(&id, now));
+        let seg_w = r[2] / labels.len().max(1) as f32;
+        let hot_i = ((self.cursor.0 - r[0]) / seg_w).floor().clamp(0.0, (labels.len() - 1) as f32) as usize;
+        draw_seg(pix, r, labels, v, pr, false, |i| if i == hot_i { hv } else { 0.0 }, Some(semibold), 11.0 * s, &self.pal, s);
     }
 
     pub fn draw(&mut self, text: Option<&Text>, dark: bool) {
-        if self.draw_opening() {
-            return;
-        }
-        let Some(t) = text else { return };
-        let size = self.window.inner_size();
-        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
-            return;
-        };
-        let s = self.scale();
-        let id = Transform::identity();
-        let now = Instant::now();
-        if self.pal.dark != dark {
-            self.pal = Pal::new(dark);
-            self.bg = None;
-            set_dark_mode(&self.window, dark);
-        }
+        if self.base.draw_opening() { return; }
+        let (Some(t), size) = (text, self.window.inner_size()) else { return };
+        if size.width == 0 || size.height == 0 { return; }
+        let (s, now) = (self.scale(), Instant::now());
+        self.base.prepare_paint(dark, (size.width, size.height));
         let pal = self.pal;
-        crate::theme::set_ui_dark(pal.dark);
         let pressing = self.presses.step(now, self.drag);
-        let mut animating = update_hovers(&mut self.hovers, self.hover, now) | pressing;
-        self.sync_progress();
-        if self.draw_switch_frame(t, now, w, h) {
-            if pressing {
-                self.window.request_redraw();
+        let mut anim_on = self.hovers.update(self.hover, now) | pressing;
+        if let Some(pr) = &self.progress && let Ok(outcomes) = pr.outcomes.lock() {
+            for row in self.files.iter_mut().filter(|r| matches!(r.status, Status::Waiting)) {
+                let Some(Some(o)) = row.slot.and_then(|i| outcomes.get(i)) else { continue };
+                row.status = match o {
+                    Outcome::Done(p) => Status::Done(p.clone()),
+                    Outcome::Kept(p, why) => Status::Kept(p.clone(), why),
+                    Outcome::Skipped => Status::Skipped,
+                    Outcome::Failed(e) => Status::Failed(plain(e)),
+                };
             }
+        }
+        if self.draw_switch_frame(t, now) {
+            if pressing { self.window.request_redraw(); }
             return;
         }
-
-        let stale = |p: &Option<Pixmap>| p.as_ref().is_none_or(|p| p.width() != size.width || p.height() != size.height);
-        if stale(&self.bg) {
-            self.bg = render_background(size.width, size.height, self.acrylic, &pal);
-        }
-        if stale(&self.canvas) {
-            self.canvas = Pixmap::new(size.width, size.height);
-        }
-        if stale(&self.body) {
-            self.body = Pixmap::new(size.width, size.height);
-        }
-        if stale(&self.fixed) {
-            self.fixed = Pixmap::new(size.width, size.height);
-        }
-        let icon_px = (16.0 * s).round() as u32;
-        if self.icon.as_ref().is_none_or(|(px, _)| *px != icon_px) {
-            self.icon = Some((icon_px, crate::icon::render(icon_px)));
+        for slot in [&mut self.base.canvas, &mut self.body, &mut self.fixed] {
+            ensure_pixmap(slot, size.width, size.height);
         }
         let lay = self.layout(t);
-        {
-            let rows: Vec<(&'static str, &str, bool)> = lay.rows.iter().map(|r| (r.title, r.desc.as_str(), !(r.title == "Quality" && !self.files.is_empty()))).collect();
-            self.desc_fx.update(&rows, now, self.desc_page != Some(self.animation));
-            self.desc_page = Some(self.animation);
-            animating |= self.desc_fx.active(now);
-        }
-        forget_unplaced(&mut self.anims, &lay.items);
+        let fx_rows: Vec<_> = lay.rows.iter().map(|r| (r.title, r.desc.as_str(), !(r.title == "Quality" && !self.files.is_empty()))).collect();
+        self.desc_fx.update(&fx_rows, now, self.desc_page != Some(self.animation));
+        self.desc_page = Some(self.animation);
+        anim_on |= self.desc_fx.active(now);
+        self.anims.retain(|a| lay.items.iter().any(|p| p.id == a.0));
         self.presses.retain(|k| lay.items.iter().any(|p| p.id == *k));
-        let list_px = [(lay.list[0] * s) as u32, (lay.list[1] * s) as u32, (lay.list[2] * s).ceil() as u32, (lay.list[3] * s).ceil() as u32];
-        if self.list_layer.as_ref().is_none_or(|p| p.width() != list_px[2] || p.height() != list_px[3]) {
-            self.list_layer = Pixmap::new(list_px[2].max(1), list_px[3].max(1));
-        }
-        let (Some(bg), Some(mut pix), Some(mut body), Some(mut fixed), Some(mut list)) = (self.bg.as_ref(), self.canvas.take(), self.body.take(), self.fixed.take(), self.list_layer.take()) else {
+        let lpx = [(lay.list[0] * s) as u32, (lay.list[1] * s) as u32, (lay.list[2] * s).ceil() as u32, (lay.list[3] * s).ceil() as u32];
+        ensure_pixmap(&mut self.list_layer, lpx[2].max(1), lpx[3].max(1));
+        let Some(mut pix) = self.base.canvas.take().filter(|_| self.base.bg.is_some()) else { return };
+        let (Some(mut body), Some(mut fixed), Some(mut list)) = (self.body.take(), self.fixed.take(), self.list_layer.take()) else {
+            self.base.canvas = Some(pix);
             return;
         };
-        pix.data_mut().copy_from_slice(bg.data());
+        self.base.paint_chrome(&mut pix, "Convert", (W, self.hv(Wd::Close, now), self.presses.value(&Wd::Close, now)), Some(t));
         body.fill(Color::TRANSPARENT);
         fixed.fill(Color::TRANSPARENT);
-        let semibold = self.semibold.as_deref().unwrap_or(t);
+        let sb_arc = self.semibold.clone();
+        let sb = sb_arc.as_deref().unwrap_or(t);
         let running = self.running();
-
-        if let Some((_, icon)) = &self.icon {
-            pix.draw_pixmap((14.0 * s).round() as i32, ((TITLE_H - 16.0) / 2.0 * s).round() as i32, icon.as_ref(), &PixmapPaint::default(), id, None);
-        }
-        semibold.draw(&mut pix, "Convert", 38.0 * s, (TITLE_H / 2.0 - 8.5) * s, 12.5 * s, pal.dim);
-        {
-            let hv = self.hv(Wd::Close, now);
-            let pr = self.presses.value(&Wd::Close, now);
-            let r = [(W - 40.0) * s, 6.0 * s, 28.0 * s, 28.0 * s];
-            let glow = hv + 0.8 * pr.clamp(0.0, 1.0);
-            if glow > 0.0
-                && let Some(p) = PathBuilder::from_circle(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, r[2] / 2.0 * (1.0 - 0.1 * pr))
-            {
-                pix.fill_path(&p, &paint([pal.lift[0], pal.lift[1], pal.lift[2]], (pal.lift[3] as f32 * glow).min(255.0) as u8), FillRule::Winding, id, None);
-            }
-            let hv = hv.max(pr.clamp(0.0, 1.0));
-            let (cx, cy, k) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 4.5 * s * (1.0 - 0.15 * pr));
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - k, cy - k);
-            pb.line_to(cx + k, cy + k);
-            pb.move_to(cx + k, cy - k);
-            pb.line_to(cx - k, cy + k);
-            if let Some(p) = pb.finish() {
-                pix.stroke_path(&p, &paint(mix(pal.dim, pal.text, hv), 255), &Stroke { width: 1.4 * s, line_cap: tiny_skia::LineCap::Round, ..Default::default() }, id, None);
-            }
-        }
-
         for c in &lay.cards {
-            glass_card(&mut body, c[0] * s, c[1] * s, c[2] * s, c[3] * s, 14.0 * s, s, &pal);
+            glass_card(&mut body, c.map(|v| v * s), 14.0 * s, s, &pal);
         }
-        for (x, y, title) in &lay.heads {
-            if !title.is_empty() {
-                semibold.draw(&mut body, title, x * s, y * s, 12.5 * s, pal.text);
-            }
+        for (x, y, ttl) in &lay.heads {
+            if !ttl.is_empty() { sb.draw(&mut body, ttl, x * s, y * s, 12.5 * s, pal.text); }
         }
         for r in &lay.rows {
-            let ctl_left = lay.items.iter().filter(|p| p.rect[0] >= RIGHT_X && p.rect[1] >= r.y && p.rect[1] < r.y + r.h).map(|p| p.rect[0]).fold(f32::MAX, f32::min);
-            let room = ((ctl_left.min(RIGHT_X + RIGHT_W) - r.x - 10.0) * s).max(20.0);
+            let cl = lay.items.iter().filter(|p| p.rect[0] >= RIGHT_X && p.rect[1] >= r.y && p.rect[1] < r.y + r.h).map(|p| p.rect[0]).fold(f32::MAX, f32::min);
+            let room = ((cl.min(RIGHT_X + RIGHT_W) - r.x - 10.0) * s).max(20.0);
+            let (tx, ty, fh) = (r.x * s, (r.y + 6.0) * s, (r.h - 15.6) / 2.0 * s);
             if r.desc.is_empty() {
-                semibold.draw(&mut body, r.title, r.x * s, (r.y + (r.h - 12.0 * 1.3) / 2.0) * s, 12.5 * s, pal.text);
-            } else {
-                semibold.draw(&mut body, r.title, r.x * s, (r.y + 6.0) * s, 12.5 * s, pal.text);
-                let d = crate::settings::fit_text(t, &r.desc, 10.5 * s, room);
-                match self.desc_fx.fading(r.title, now) {
-                    Some((from, p)) => {
-                        let from = crate::settings::fit_text(t, from, 10.5 * s, room);
-                        crate::settings::fade_text(t, &mut body, &from, &d, p, r.x * s, (r.y + 22.0) * s, 10.5 * s, room, pal.dim, s);
-                    }
-                    None => t.draw(&mut body, &d, r.x * s, (r.y + 22.0) * s, 10.5 * s, pal.dim),
-                }
-            }
-        }
-
-        list.fill(Color::TRANSPARENT);
-        if self.files.is_empty() {
-            let title = if self.animation { "Drop animations here" } else { "Drop pictures here" };
-            let (cx, cy) = (list_px[2] as f32 / 2.0, list_px[3] as f32 / 2.0);
-            semibold.draw_centered(&mut list, title, cx, cy, 13.0 * s, mix(pal.dim, pal.text, 0.35));
-        }
-        for (i, f) in self.files.iter().enumerate() {
-            let y = i as f32 * FILE_ROW_H - self.scroll;
-            if y + FILE_ROW_H < 0.0 || y > lay.list[3] {
+                sb.draw(&mut body, r.title, tx, (r.y * s) + fh, 12.5 * s, pal.text);
                 continue;
             }
-            let rm = self.hv(Wd::Remove(i), now);
-            let rp = self.presses.value(&Wd::Remove(i), now);
-            if i % 2 == 0
-                && let Some(p) = rrect(0.0, y * s, list_px[2] as f32, (FILE_ROW_H - 4.0) * s, 9.0 * s)
-            {
-                list.fill_path(&p, &paint([pal.text[0], pal.text[1], pal.text[2]], if pal.dark { 8 } else { 10 }), FillRule::Winding, id, None);
+            sb.draw(&mut body, r.title, tx, ty, 12.5 * s, pal.text);
+            let (px, dy) = (10.5 * s, (r.y + 22.0) * s);
+            if let Some((from, p)) = self.desc_fx.fading(r.title, now) && !needs_shaping(from) && !needs_shaping(&r.desc) {
+                let (a, b) = (fit_text(t, &normalize_display(from), px, room), fit_text(t, &normalize_display(&r.desc), px, room));
+                fade_text(t, &mut body, &a, &b, p, tx, dy, px, room, pal.dim, s);
+            } else {
+                let txt = fit_text(t, &r.desc, px, room);
+                t.draw(&mut body, &txt, tx, dy, px, pal.dim);
             }
-            let name_room = (lay.list[2] - 52.0) * s;
-            let name = crate::text::normalize_display(&f.name);
-            if !semibold.draw_system(&mut list, &name, 10.0 * s, (y + 5.0) * s, 12.0 * s, name_room, pal.text) {
-                let n = crate::settings::fit_text(t, &name, 12.0 * s, name_room);
-                semibold.draw(&mut list, &n, 10.0 * s, (y + 5.0) * s, 12.0 * s, pal.text);
+        }
+        list.fill(Color::TRANSPARENT);
+        let (lw, lh) = (lpx[2] as f32, lpx[3] as f32);
+        if self.files.is_empty() {
+            let msg = if self.animation { "Drop animations here" } else { "Drop pictures here" };
+            sb.draw_centered(&mut list, msg, lw / 2.0, lh / 2.0, 13.0 * s, mix(pal.dim, pal.text, 0.35));
+        }
+        let room = (lay.list[2] - 52.0) * s;
+        let fname = |p: &Path| p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        for (i, f) in self.files.iter().enumerate() {
+            let y = i as f32 * FILE_ROW_H - self.scroll;
+            if y + FILE_ROW_H < 0.0 || y > lay.list[3] { continue; }
+            if i % 2 == 0 {
+                let rr = [0.0, y * s, lw, (FILE_ROW_H - 4.0) * s];
+                let p = paint(pal.text, if pal.dark { 8 } else { 10 });
+                fill_round_rect(&mut list, rr, 9.0 * s, &p);
             }
             let (sub, col) = match &f.status {
                 Status::Waiting => (f.info.clone(), pal.dim),
-                Status::Done(p) => (format!("\u{2192} {}", p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())), [52, 190, 140]),
-                Status::Kept(p, why) => (format!("\u{2192} {} (original kept: {why})", p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())), pal.dim),
-                Status::Skipped => ("Skipped: the output file already exists".to_string(), pal.dim),
+                Status::Done(p) => (format!("\u{2192} {}", fname(p)), [52, 190, 140]),
+                Status::Kept(p, w) => (format!("\u{2192} {} (original kept: {w})", fname(p)), pal.dim),
+                Status::Skipped => ("Skipped: the output file already exists".into(), pal.dim),
                 Status::Failed(e) => (e.clone(), pal.danger),
             };
-            let sub = crate::text::normalize_display(&sub);
-            if !t.draw_system(&mut list, &sub, 10.0 * s, (y + 22.0) * s, 10.5 * s, name_room, col) {
-                let sub = crate::settings::fit_text(t, &sub, 10.5 * s, name_room);
-                t.draw(&mut list, &sub, 10.0 * s, (y + 22.0) * s, 10.5 * s, col);
+            for (dt, raw_s, dy, px, c) in [(sb, f.name.as_str(), 5.0, 12.0, pal.text), (t, sub.as_str(), 22.0, 10.5, col)] {
+                let (txt, yy, pxs) = (normalize_display(raw_s), (y + dy) * s, px * s);
+                if !dt.draw_system(&mut list, &txt, 10.0 * s, yy, pxs, room, c) {
+                    dt.draw(&mut list, &fit_text(t, &txt, pxs, room), 10.0 * s, yy, pxs, c);
+                }
             }
-            if running {
-                continue;
+            if running { continue; }
+            let (rm, rp) = (self.hv(Wd::Remove(i), now), self.presses.value(&Wd::Remove(i), now));
+            let (cx, cy, k) = ((lay.list[2] - 18.0) * s, (y + 19.0) * s, 3.6 * s * (1.0 - 0.18 * rp));
+            if rp > 0.0 {
+                let [lr, lg, lb, la] = pal.lift;
+                let rad = 11.0 * s * (1.0 - 0.1 * rp);
+                let p = paint([lr, lg, lb], (la as f32 * rp.min(1.0)) as u8);
+                list.fill_circle(cx, cy, rad, &p);
             }
-            let (cx, cy, k) = ((lay.list[2] - 18.0) * s, (y + 21.0 - 2.0) * s, 3.6 * s * (1.0 - 0.18 * rp));
-            if rp > 0.0
-                && let Some(p) = PathBuilder::from_circle(cx, cy, 11.0 * s * (1.0 - 0.1 * rp))
-            {
-                list.fill_path(&p, &paint([pal.lift[0], pal.lift[1], pal.lift[2]], (pal.lift[3] as f32 * rp.min(1.0)) as u8), FillRule::Winding, id, None);
-            }
-            let rm = (rm + rp.clamp(0.0, 1.0)).min(1.0);
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - k, cy - k);
-            pb.line_to(cx + k, cy + k);
-            pb.move_to(cx + k, cy - k);
-            pb.line_to(cx - k, cy + k);
-            if let Some(p) = pb.finish() {
-                list.stroke_path(&p, &paint(mix(pal.dim, pal.text, rm), 255), &Stroke { width: 1.3 * s, line_cap: tiny_skia::LineCap::Round, ..Default::default() }, id, None);
-            }
+            let kc = mix(pal.dim, pal.text, (rm + rp.clamp(0.0, 1.0)).min(1.0));
+            stroke_cross(&mut list, [cx, cy], k, kc, &cap_stroke(1.3 * s));
         }
-        let mut fixed_rect: Option<tiny_skia::IntRect> = None;
-        let mut page_from: Option<f32> = None;
+        let (mut fixed_rect, mut page_from) = (None, None);
+        let pill = |pix: &mut Pixmap, r: [f32; 4], (hv, pr, a): (f32, f32, f32), prim: bool| {
+            let rr = pressed_rect(r, pr);
+            if prim { fill_accent_pill(pix, rr, (255.0 * a * (0.9 + 0.1 * hv)) as u8); } else { glass_chip(pix, rr, hv.max(pr.clamp(0.0, 1.0)) * a, false, s, &pal); }
+            press_wash(pix, rr, rr[3] / 2.0, pr * a, pal.dark && !prim);
+        };
         for it in &lay.items {
-            let r = [it.rect[0] * s, it.rect[1] * s, it.rect[2] * s, it.rect[3] * s];
-            let hv = self.hv(it.id, now);
-            let pr = self.presses.value(&it.id, now);
-            let lit = |hv: f32| hv.max(pr.clamp(0.0, 1.0));
+            let r = self.scale_rect(it.rect);
+            let (cy, hv, pr) = (r[1] + r[3] / 2.0, self.hv(it.id, now), self.presses.value(&it.id, now));
             match &it.ctl {
-                Ctl::Chip(label) => {
-                    if matches!(it.id, Wd::Remove(_) | Wd::Close) {
-                        continue;
-                    }
-                    let a = if running && it.id == Wd::Clear { 0.45 } else { 1.0 };
-                    let rr = pressed_rect(r, pr);
-                    glass_chip(&mut body, rr, lit(hv) * a, false, s, &pal);
-                    press_wash(&mut body, rr, rr[3] / 2.0, pr * a, pal.dark);
-                    semibold.draw_centered(&mut body, label, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 11.5 * s, mix(pal.dim, pal.text, a));
+                Ctl::Chip(_) if matches!(it.id, Wd::Remove(_) | Wd::Close) => {}
+                Ctl::Chip(_) | Ctl::Button { .. } => {
+                    let (lbl, a, prim, px) = match &it.ctl {
+                        Ctl::Button { label, primary, enabled } => (*label, if *enabled { 1.0 } else { 0.45 }, *primary, if *primary { 13.0 } else { 12.5 }),
+                        Ctl::Chip(l) => (l.as_str(), if running && it.id == Wd::Clear { 0.45 } else { 1.0 }, false, 11.5),
+                        _ => unreachable!(),
+                    };
+                    pill(&mut body, r, (hv, pr, a), prim);
+                    let col = if prim { [255; 3] } else { mix(pal.dim, pal.text, a) };
+                    sb.draw_centered(&mut body, lbl, r[0] + r[2] / 2.0, cy, px * s, col);
                 }
-                Ctl::Drop(label) => {
-                    let rr = pressed_rect(r, pr);
-                    glass_chip(&mut body, rr, lit(hv), false, s, &pal);
-                    press_wash(&mut body, rr, rr[3] / 2.0, pr, pal.dark);
-                    let (px, arrow, gap) = (11.5 * s, 7.0 * s, 7.0 * s);
-                    let lw = semibold.measure(label, px);
-                    let left = r[0] + (r[2] - lw - gap - arrow) / 2.0;
-                    let cy = r[1] + r[3] / 2.0;
-                    semibold.draw_centered(&mut body, label, left + lw / 2.0, cy, px, pal.text);
+                Ctl::Drop(lbl) => {
+                    pill(&mut body, r, (hv, pr, 1.0), false);
+                    let (px, aw, gap) = (11.5 * s, 7.0 * s, 7.0 * s);
+                    let lw = sb.measure(lbl, px);
+                    let left = r[0] + (r[2] - lw - gap - aw) / 2.0;
+                    sb.draw_centered(&mut body, lbl, left + lw / 2.0, cy, px, pal.text);
                     let ax = left + lw + gap;
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(ax, cy - 1.8 * s);
-                    pb.line_to(ax + arrow, cy - 1.8 * s);
-                    pb.line_to(ax + arrow / 2.0, cy + 2.2 * s);
-                    pb.close();
-                    if let Some(p) = pb.finish() {
-                        body.fill_path(&p, &paint(pal.text, 255), FillRule::Winding, id, None);
-                    }
-                }
-                Ctl::Button { label, primary, enabled } => {
-                    let a = if *enabled { 1.0 } else { 0.45 };
-                    let rr = pressed_rect(r, pr);
-                    if *primary {
-                        if let Some(p) = rrect(rr[0], rr[1], rr[2], rr[3], rr[3] / 2.0) {
-                            body.fill_path(&p, &accent_paint_a(rr, (255.0 * a * (0.9 + 0.1 * hv)) as u8), FillRule::Winding, id, None);
-                        }
-                        press_wash(&mut body, rr, rr[3] / 2.0, pr * a, false);
-                        semibold.draw_centered(&mut body, label, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 13.0 * s, [255, 255, 255]);
-                    } else {
-                        glass_chip(&mut body, rr, lit(hv) * a, false, s, &pal);
-                        press_wash(&mut body, rr, rr[3] / 2.0, pr * a, pal.dark);
-                        semibold.draw_centered(&mut body, label, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 12.5 * s, mix(pal.dim, pal.text, a));
-                    }
+                    body.fill_opt(polyline(&[(ax, cy - 1.8 * s), (ax + aw, cy - 1.8 * s), (ax + aw / 2.0, cy + 2.2 * s)], true), &paint(pal.text, 255));
                 }
                 Ctl::Switch(on) => {
-                    let (v, moving) = anim(&mut self.anims, it.id, if *on { 1.0 } else { 0.0 }, KNOB_MS, EASE_SPRING, now);
-                    animating |= moving;
-                    if let Some(p) = rrect(r[0], r[1], r[2], r[3], r[3] / 2.0) {
-                        body.fill_path(&p, &paint(pal.switch_off, 235), FillRule::Winding, id, None);
-                        if v > 0.0 {
-                            body.fill_path(&p, &accent_paint_a(r, (v.clamp(0.0, 1.0) * 255.0) as u8), FillRule::Winding, id, None);
-                        }
-                        if hv > 0.0 {
-                            body.stroke_path(&p, &accent_paint_a(r, (150.0 * hv) as u8), &Stroke { width: 1.5 * s, ..Default::default() }, id, None);
-                        }
-                    }
-                    let knob = r[3] / 2.0 - 2.5 * s;
-                    let (x_off, x_on) = (r[0] + r[3] / 2.0, r[0] + r[2] - r[3] / 2.0);
-                    let (rx, ry) = (knob * (1.0 + 0.34 * pr), knob * (1.0 - 0.05 * pr));
-                    let kx = x_off + (x_on - x_off) * v + (rx - knob) * (1.0 - 2.0 * v.clamp(0.0, 1.0));
-                    let ky = r[1] + r[3] / 2.0;
-                    if let Some(p) = Rect::from_xywh(kx - rx, ky + 0.8 * s - ry, 2.0 * rx, 2.0 * ry).and_then(PathBuilder::from_oval) {
-                        body.fill_path(&p, &paint([0, 6, 20], 55), FillRule::Winding, id, None);
-                    }
-                    if let Some(p) = Rect::from_xywh(kx - rx, ky - ry, 2.0 * rx, 2.0 * ry).and_then(PathBuilder::from_oval) {
-                        body.fill_path(&p, &paint([255, 255, 255], 255), FillRule::Winding, id, None);
-                    }
+                    let (v, m) = anim(&mut self.anims, it.id, f32::from(u8::from(*on)), KNOB_MS, EASE_SPRING, now);
+                    anim_on |= m;
+                    draw_switch_track(&mut body, r, v, hv, 235, s, &pal);
+                    draw_switch_knob(&mut body, r, v, pr, false, s);
                 }
                 Ctl::Seg(labels, sel) => {
-                    let starts = self.anims.iter().any(|a| a.0 == it.id && (a.2 - *sel as f32).abs() > f32::EPSILON);
-                    let (v, moving) = anim(&mut self.anims, it.id, *sel as f32, PILL_MS, EASE_PILL, now);
-                    animating |= moving;
-                    if it.id == Wd::Page && starts {
-                        page_from = Some(v);
-                    }
-                    let target = if it.id == Wd::Page {
+                    let starts = self.anims.iter().any(|(id, tw)| *id == it.id && tw.target_differs(*sel as f32));
+                    let (v, m) = anim(&mut self.anims, it.id, *sel as f32, PILL_MS, EASE_PILL, now);
+                    anim_on |= m;
+                    if it.id == Wd::Page && starts { page_from = Some(v); }
+                    let tgt = if it.id == Wd::Page {
                         fixed_rect = tiny_skia::IntRect::from_xywh(r[0] as i32 - 3, r[1] as i32 - 3, r[2].ceil() as u32 + 6, r[3].ceil() as u32 + 6);
                         &mut fixed
-                    } else {
-                        &mut body
-                    };
-                    draw_seg(target, r, labels, v, hv, pr, self.cursor.0, &pal, semibold, s);
+                    } else { &mut body };
+                    self.draw_seg_ctl(tgt, r, (labels, v), it.id, now, sb);
                 }
-                Ctl::Slider(pos, label, locked) => {
-                    let (pos, moving) = anim(&mut self.anims, it.id, *pos, SLIDE_MS, EASE_PAGE, now);
-                    animating |= moving;
-                    let pos = pos.clamp(0.0, 1.0);
-                    let label_w = SLIDER_LABEL_W * s;
-                    t.draw(&mut body, label, r[0] + (label_w - t.measure(label, 11.5 * s)).max(0.0), r[1] + (r[3] - t.line_height(11.5 * s)) / 2.0, 11.5 * s, pal.text);
+                Ctl::Slider(pos, lbl, locked) => {
+                    let (pos, m) = anim(&mut self.anims, it.id, *pos, SLIDE_MS, EASE_PAGE, now);
+                    anim_on |= m;
+                    let (pos, px) = (pos.clamp(0.0, 1.0), 11.5 * s);
+                    let lx = r[0] + (SLIDER_LABEL_W * s - t.measure(lbl, px)).max(0.0);
+                    let ly = r[1] + (r[3] - t.line_height(px)) / 2.0;
+                    t.draw(&mut body, lbl, lx, ly, px, pal.text);
                     let (t0, t1) = slider_track(r, s);
-                    let cy = r[1] + r[3] / 2.0;
-                    let track = Stroke { width: 3.0 * s, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(t0, cy);
-                    pb.line_to(t1, cy);
-                    if let Some(p) = pb.finish() {
-                        body.stroke_path(&p, &paint(if pal.dark { [255, 255, 255] } else { [20, 32, 64] }, if pal.dark { 55 } else { 45 }), &track, id, None);
-                    }
-                    let kx = t0 + (t1 - t0) * pos;
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(t0, cy);
-                    pb.line_to(kx.max(t0 + 0.1), cy);
-                    if let Some(p) = pb.finish() {
-                        body.stroke_path(&p, &accent_paint([t0, cy, (kx - t0).max(1.0), 1.0]), &track, id, None);
+                    let (track, kx) = (cap_stroke(3.0 * s), t0 + (t1 - t0) * pos);
+                    let surf = paint(if pal.dark { [255; 3] } else { [20, 32, 64] }, if pal.dark { 55 } else { 45 });
+                    let fill = accent_paint([t0, cy, (kx - t0).max(1.0), 1.0]);
+                    for (end, p) in [(t1, surf), (kx.max(t0 + 0.1), fill)] {
+                        let ln = polyline(&[(t0, cy), (end, cy)], false);
+                        body.stroke_opt(ln, &p, &track);
                     }
                     if !*locked {
-                        let kr = (5.5 + 1.0 * hv + 1.5 * pr) * s;
-                        if pr > 0.0
-                            && let Some(p) = PathBuilder::from_circle(kx, cy, kr + 4.0 * s * pr)
-                        {
-                            body.fill_path(&p, &accent_paint_a([kx - kr, cy - kr, 2.0 * kr, 2.0 * kr], (70.0 * pr.min(1.0)) as u8), FillRule::Winding, id, None);
+                        let kr = (5.5 + hv + 1.5 * pr) * s;
+                        if pr > 0.0 {
+                            let ga = (70.0 * pr.min(1.0)) as u8;
+                            let g = accent_paint_a([kx - kr, cy - kr, 2.0 * kr, 2.0 * kr], ga);
+                            body.fill_circle(kx, cy, kr + 4.0 * s * pr, &g);
                         }
-                        if let Some(p) = PathBuilder::from_circle(kx, cy + 0.8 * s, kr) {
-                            body.fill_path(&p, &paint([0, 6, 20], 60), FillRule::Winding, id, None);
-                        }
-                        if let Some(p) = PathBuilder::from_circle(kx, cy, kr) {
-                            body.fill_path(&p, &paint([255, 255, 255], 255), FillRule::Winding, id, None);
-                        }
+                        body.fill_circle(kx, cy + 0.8 * s, kr, &paint([0, 6, 20], 60));
+                        body.fill_circle(kx, cy, kr, &paint([255; 3], 255));
                     }
                 }
                 Ctl::Field => {
-                    let editing = self.focus == Some(it.id);
-                    let ed = match it.id {
-                        Wd::FPercent => &self.f_percent,
-                        Wd::FW => &self.f_w,
-                        Wd::FH => &self.f_h,
-                        _ => &self.template,
-                    };
-                    if let Some(p) = rrect(r[0], r[1], r[2], r[3], 8.0 * s) {
-                        body.fill_path(&p, &paint4(if editing { pal.field_edit } else { pal.field }), FillRule::Winding, id, None);
-                        let (border, width) = if editing {
-                            (accent_paint(r), 1.5 * s)
-                        } else {
-                            let b = if pal.dark { paint([255, 255, 255], (36.0 + 34.0 * hv) as u8) } else { paint([20, 32, 64], (60.0 + 50.0 * hv) as u8) };
-                            (b, 1.0_f32.max(s * 0.75))
-                        };
-                        body.stroke_path(&p, &border, &Stroke { width, ..Default::default() }, id, None);
+                    let ed_on = self.focus == Some(it.id);
+                    let ed = &self.editors[EDITORS.iter().position(|&f| f == it.id).unwrap_or(0)];
+                    draw_panel_field(&mut body, r, ed_on, hv, s, &pal);
+                    let (px, tx, fr) = (12.0 * s, r[0] + 9.0 * s, r[2] - 18.0 * s);
+                    let (lh, fit) = (t.line_height(px), fit_text_left(t, &ed.text, px, fr));
+                    let ty = r[1] + r[3] / 2.0 - lh / 2.0;
+                    if ed_on && ed.all && !ed.text.is_empty() {
+                        let sel = [r[0] + 8.0 * s, r[1] + 4.0 * s, t.measure(&fit, px).min(fr) + 2.0 * s, r[3] - 8.0 * s];
+                        fill_round_rect(&mut body, sel, 4.0 * s, &paint([59, 120, 245], 70));
                     }
-                    let px = 12.0 * s;
-                    let ty = r[1] + r[3] / 2.0 - t.line_height(px) / 2.0;
-                    let room = r[2] - 18.0 * s;
-                    let fitted = crate::settings::fit_text_left(t, &ed.text, px, room);
-                    if editing && ed.all && !ed.text.is_empty() {
-                        let sel = [r[0] + 8.0 * s, r[1] + 4.0 * s, t.measure(&fitted, px).min(room), r[3] - 8.0 * s];
-                        if let Some(p) = rrect(sel[0], sel[1], sel[2] + 2.0 * s, sel[3], 4.0 * s) {
-                            body.fill_path(&p, &paint([59, 120, 245], 70), FillRule::Winding, id, None);
-                        }
-                    }
-                    t.draw(&mut body, &fitted, r[0] + 9.0 * s, ty, px, pal.text);
+                    t.draw(&mut body, &fit, tx, ty, px, pal.text);
                     if it.id == Wd::FPercent {
-                        let tw = t.measure(&fitted, px);
-                        t.draw(&mut body, "%", r[0] + 9.0 * s + tw + 3.0 * s, ty, px, pal.dim);
+                        t.draw(&mut body, "%", tx + t.measure(&fit, px) + 3.0 * s, ty, px, pal.dim);
                     }
-                    if editing && !ed.all {
-                        let before = &ed.text[..ed.caret.min(ed.text.len())];
-                        let cx = (r[0] + 9.0 * s + t.measure(&crate::settings::fit_text_left(t, before, px, room), px) + 1.0 * s).round();
-                        if let Some(c) = Rect::from_xywh(cx, ty + 1.0 * s, 1.5 * s, t.line_height(px) - 2.0 * s) {
-                            body.fill_rect(c, &paint(pal.text, 255), id, None);
-                        }
+                    if ed_on && !ed.all {
+                        let bef = &ed.text[..ed.caret.min(ed.text.len())];
+                        draw_caret(&mut body, (tx + t.measure(&fit_text_left(t, bef, px, fr), px) + s).round(), ty, lh, s, pal.text);
                     }
                 }
             }
         }
-
-        let (bar_x, bar_w) = (162.0 * s, (W - 162.0 - 16.0 - 130.0 - 8.0 - 112.0 - 12.0) * s);
-        let mut status_line: Option<(String, [u8; 3])> = self.status.as_ref().map(|(m, err)| (m.clone(), if *err { pal.danger } else { pal.dim }));
-        if self.progress.is_none() {
-            self.bar = None;
-        }
+        let (bx, bw) = (162.0 * s, (W - 162.0 - 16.0 - 130.0 - 8.0 - 112.0 - 12.0) * s);
+        let mut st = self.status.as_ref().map(|(m, e)| (m.clone(), if *e { pal.danger } else { pal.dim }));
         if let Some(pr) = &self.progress {
             let fin = pr.finished.load(Ordering::Relaxed);
             let frac = if pr.total == 0 { 0.0 } else { fin as f32 / pr.total as f32 };
-            if let Some(p) = rrect(bar_x, (BOTTOM_Y + 30.0) * s, bar_w, 5.0 * s, 2.5 * s) {
-                body.fill_path(&p, &paint4(pal.field), FillRule::Winding, id, None);
-            }
-            let (shown, moving) = bar_fill(&mut self.bar, Arc::as_ptr(pr) as usize, frac, now, crate::settings::animations_on());
-            animating |= moving;
+            fill_round_rect(&mut body, [bx, (BOTTOM_Y + 30.0) * s, bw, 5.0 * s], 2.5 * s, &paint4(pal.field));
+            let batch = Arc::as_ptr(pr) as usize;
+            let (_, tw) = match &mut self.bar { Some(e) if e.0 == batch => e, _ => self.bar.insert((batch, Tween::at(frac))) };
+            let (shown, m) = tw.step(frac, PAGE_RISE_MS, EASE_PAGE, now);
+            let shown = shown.clamp(0.0, 1.0);
+            anim_on |= m;
             if shown > 0.0 {
-                let fw = (bar_w * shown).max(5.0 * s);
-                if let Some(p) = rrect(bar_x, (BOTTOM_Y + 30.0) * s, fw, 5.0 * s, 2.5 * s) {
-                    body.fill_path(&p, &accent_paint([bar_x, 0.0, fw, 1.0]), FillRule::Winding, id, None);
-                }
+                let fw = (bw * shown).max(5.0 * s);
+                let br = [bx, (BOTTOM_Y + 30.0) * s, fw, 5.0 * s];
+                fill_round_rect(&mut body, br, 2.5 * s, &accent_paint([bx, 0.0, fw, 1.0]));
             }
-            if status_line.is_none() {
-                let counts = tally(&self.files);
-                let msg = batch_line(pr.total, fin, !running, pr.cancel.load(Ordering::Relaxed), counts);
-                status_line = Some((msg, if counts.2 > 0 && !running { pal.danger } else { pal.dim }));
-            }
-        }
-        if let Some((msg, col)) = status_line {
-            let fitted = crate::settings::fit_text(t, &msg, 11.5 * s, bar_w);
-            t.draw(&mut body, &fitted, bar_x, (BOTTOM_Y + 10.0) * s, 11.5 * s, col);
-        }
-
-        let bare = self.xfade.as_ref().filter(|xf| xf.cache.is_none()).map(|_| body.clone());
-        body.draw_pixmap(list_px[0] as i32, list_px[1] as i32, list.as_ref(), &PixmapPaint::default(), id, None);
-
-        let mut began = false;
-        if let Some(mut xf) = self.xfade.take() {
-            let ms = now.saturating_duration_since(xf.t0).as_secs_f32() * 1000.0;
-            let over = ms >= crate::settings::PAGE_RISE_MS.max(crate::settings::PAGE_FADE_MS) || xf.old.width() != pix.width() || xf.old.height() != pix.height();
-            if !over && xf.cache.is_none() {
-                animating = true;
-                let (fade_in, rise) = xf.look(now);
-                self.page_alpha = through(fade_in).1;
-                let to = usize::from(self.animation);
-                let contents = match (bare.as_ref(), xf.old_list.take()) {
-                    (Some(bare), Some(old_list)) if old_list.width() == list.width() && old_list.height() == list.height() => {
-                        copy_area(&mut xf.old, bare, list_px);
-                        Some(Lists { at: (list_px[0] as i32, list_px[1] as i32), pics: by_page(old_list, list.clone(), to) })
+            if st.is_none() {
+                let (mut done, mut skip, mut fail) = (0, 0, 0);
+                for f in &self.files {
+                    match f.status {
+                        Status::Done(_) | Status::Kept(..) => done += 1,
+                        Status::Skipped => skip += 1,
+                        Status::Failed(_) => fail += 1,
+                        Status::Waiting => {}
                     }
-                    _ => None,
-                };
-                let shown = if contents.is_some() { bare.as_ref().unwrap_or(&body) } else { &body };
-                let (differs, any_same) = strip_unchanged(&mut xf.old, shown, &page_bands(&lay), s);
-                let (Some(mut same), Some(mut moving)) = (Pixmap::new(body.width(), body.height()), Pixmap::new(body.width(), body.height())) else {
-                    return;
-                };
-                split_by(shown, &differs, &mut same, &mut moving);
-                if any_same {
-                    pix.draw_pixmap(0, 0, same.as_ref(), &PixmapPaint::default(), id, None);
                 }
-                let page = lay.items.iter().find(|it| it.id == Wd::Page).and_then(|it| match &it.ctl {
-                    Ctl::Seg(labels, sel) => Some((it.rect, labels.clone(), *sel)),
-                    _ => None,
-                });
-                let cache = Switch { base: pix.clone(), pages: by_page(crop_opaque(&xf.old), crop_opaque(&moving), to), lists: contents, to, from: None, page, dark: pal.dark };
-                cache.lay_over(&mut pix, xf.seen, fade_in, rise, s);
-                xf.cache = Some(cache);
-                began = true;
-                self.xfade = Some(xf);
+                let msg = batch_line(pr.total, fin, !running, pr.cancel.load(Ordering::Relaxed), (done, skip, fail));
+                st = Some((msg, if fail > 0 && !running { pal.danger } else { pal.dim }));
+            }
+        } else {
+            self.bar = None;
+        }
+        if let Some((msg, col)) = st {
+            t.draw(&mut body, &fit_text(t, &msg, 11.5 * s, bw), bx, (BOTTOM_Y + 10.0) * s, 11.5 * s, col);
+        }
+        body.draw_layer(lpx[0] as i32, lpx[1] as i32, &list, 1.0);
+        let mut began = false;
+        let active_xf = self.xfade.as_mut().filter(|xf| xf.new.is_none() && !xf.over(now) && xf.old.width() == pix.width() && xf.old.height() == pix.height());
+        if let Some(xf) = active_xf {
+            anim_on = true;
+            let (fade_in, rise) = xf.look(now);
+            self.page_alpha = through(fade_in).1;
+            (xf.base, xf.new, xf.dark) = (Some(pix.clone()), Some(body.clone()), pal.dark);
+            xf.page = lay.items.iter().find(|it| it.id == Wd::Page).and_then(|it| match &it.ctl { Ctl::Seg(ls, sel) => Some((it.rect, ls.clone(), *sel)), _ => None });
+            xf.composite(&mut pix, &body, fade_in, rise, s);
+            began = true;
+        } else {
+            (self.xfade, self.page_alpha) = (None, 1.0);
+            pix.draw_layer(0, 0, &body, 1.0);
+        }
+        if let Some(rc) = fixed_rect && let Some(part) = fixed.as_ref().clone_rect(rc) {
+            pix.draw_layer(rc.x(), rc.y(), &part, 1.0);
+        }
+        self.base.blit(&pix);
+        if let Some(start) = began.then(Instant::now) {
+            if let Some(xf) = self.xfade.as_mut() { xf.t0 = start; }
+            if let Some(from) = page_from && let Some((_, tw)) = self.anims.iter_mut().find(|a| a.0 == Wd::Page) {
+                tw.restart_from(from, start, PILL_MS, EASE_PILL);
             }
         }
-        if !began {
-            self.page_alpha = 1.0;
-            pix.draw_pixmap(0, 0, body.as_ref(), &PixmapPaint::default(), id, None);
-        }
-        if let Some(rc) = fixed_rect
-            && let Some(part) = fixed.as_ref().clone_rect(rc)
-        {
-            pix.draw_pixmap(rc.x(), rc.y(), part.as_ref(), &PixmapPaint::default(), id, None);
-        }
-
-        self.present(&pix, w, h);
-        if began {
-            let start = Instant::now();
-            if let Some(xf) = self.xfade.as_mut() {
-                xf.t0 = start;
-                xf.fade = Xfade::fade_from(start);
-            }
-            if let Some(from) = page_from {
-                restart(&mut self.anims, Wd::Page, from, start, PILL_MS, EASE_PILL);
-            }
-        }
-        self.canvas = Some(pix);
-        self.body = Some(body);
-        self.fixed = Some(fixed);
-        self.list_layer = Some(list);
-        if animating {
+        (self.base.canvas, self.body, self.fixed, self.list_layer) = (Some(pix), Some(body), Some(fixed), Some(list));
+        if anim_on {
             self.window.request_redraw();
         }
     }
 
-    pub(crate) fn begin_opening(&mut self) {
-        self.finish_opening();
-        self.opening = crate::settings::Opening::begin(self.window.clone(), |t| self.present_opening(t));
-    }
-
-    pub(crate) fn finish_opening(&mut self) {
-        self.opening = None;
-    }
-
-    fn draw_opening(&mut self) -> bool {
-        let Some(opening) = self.opening.take() else {
+    fn draw_switch_frame(&mut self, t: &Text, now: Instant) -> bool {
+        let Some(xf) = self.xfade.as_ref().filter(|xf| !xf.over(now) && xf.dark == self.pal.dark) else {
             return false;
         };
-        let size = self.window.inner_size();
-        if self.canvas.as_ref().is_none_or(|p| p.width() != size.width || p.height() != size.height) {
+        let (Some(base), Some(new)) = (&xf.base, &xf.new) else {
             return false;
-        }
-        if opening.step(|t| self.present_opening(t)) {
-            self.opening = Some(opening);
-        }
-        true
-    }
-
-    pub(crate) fn present_opening(&mut self, t: f32) {
-        let Some(pix) = self.canvas.take() else {
-            return;
         };
-        if let (Some(w), Some(h)) = (NonZeroU32::new(pix.width()), NonZeroU32::new(pix.height())) {
-            let frame = crate::settings::opening_frame(&pix, t, self.scale());
-            self.present(frame.as_ref().unwrap_or(&pix), w, h);
-        }
-        self.canvas = Some(pix);
-    }
-
-    pub(crate) fn present_closing(&mut self, t: f32) {
-        let Some(pix) = self.canvas.take() else {
-            return;
-        };
-        if let (Some(w), Some(h), Some(frame)) = (NonZeroU32::new(pix.width()), NonZeroU32::new(pix.height()), crate::settings::closing_frame(&pix, self.bg.as_ref(), t, self.scale())) {
-            self.present(&frame, w, h);
-        }
-        self.canvas = Some(pix);
-    }
-
-    fn present(&mut self, pix: &Pixmap, w: NonZeroU32, h: NonZeroU32) {
-        if self.surface.resize(w, h).is_ok()
-            && let Ok(mut buf) = self.surface.buffer_mut()
-        {
-            for (dst, src) in buf.iter_mut().zip(pix.data().as_chunks::<4>().0) {
-                *dst = (src[3] as u32) << 24 | (src[0] as u32) << 16 | (src[1] as u32) << 8 | src[2] as u32;
-            }
-            let _ = buf.present();
-        }
-    }
-
-    fn draw_switch_frame(&mut self, t: &Text, now: Instant, w: NonZeroU32, h: NonZeroU32) -> bool {
-        let Some(mut pix) = self.canvas.take() else {
+        let Some(mut pix) = self.base.canvas.take_if(|pix| base.width() == pix.width() && base.height() == pix.height()) else {
             return false;
         };
         let s = self.scale();
-        let (fade_in, mut animating) = {
-            let Some((xf, sw)) = self.xfade.as_ref().and_then(|xf| xf.cache.as_ref().map(|c| (xf, c))) else {
-                self.canvas = Some(pix);
-                return false;
-            };
-            if xf.over(now) || sw.dark != self.pal.dark || sw.base.width() != pix.width() || sw.base.height() != pix.height() {
-                self.canvas = Some(pix);
-                return false;
-            }
-            let (fade_in, rise) = xf.look(now);
-            sw.lay_over(&mut pix, xf.seen, fade_in, rise, s);
-            let mut animating = true;
-            if let Some((rect, labels, sel)) = &sw.page {
-                let (v, moving) = anim(&mut self.anims, Wd::Page, *sel as f32, PILL_MS, EASE_PILL, now);
-                animating |= moving;
-                let r = [rect[0] * s, rect[1] * s, rect[2] * s, rect[3] * s];
-                let semibold = self.semibold.as_deref().unwrap_or(t);
-                draw_seg(&mut pix, r, labels, v, self.hv(Wd::Page, now), self.presses.value(&Wd::Page, now), self.cursor.0, &self.pal, semibold, s);
-            }
-            (fade_in, animating)
-        };
+        let (fade_in, rise) = xf.look(now);
+        pix.data_mut().copy_from_slice(base.data());
+        xf.composite(&mut pix, new, fade_in, rise, s);
+        if let Some((rect, labels, sel)) = &xf.page {
+            let (v, _) = anim(&mut self.anims, Wd::Page, *sel as f32, PILL_MS, EASE_PILL, now);
+            let semibold_arc = self.semibold.clone();
+            let semibold = semibold_arc.as_deref().unwrap_or(t);
+            self.draw_seg_ctl(&mut pix, self.scale_rect(*rect), (labels, v), Wd::Page, now, semibold);
+        }
         self.page_alpha = through(fade_in).1;
-        self.present(&pix, w, h);
-        self.canvas = Some(pix);
-        animating |= fade_in < 1.0;
-        if animating {
-            self.window.request_redraw();
-        }
+        self.base.blit(&pix);
+        self.base.canvas = Some(pix);
+        self.window.request_redraw();
         true
-    }
-
-    pub fn frame_wake(&mut self) -> Option<Instant> {
-        crate::settings::frame_wake(&mut self.frames, &self.window)
-    }
-
-    pub fn frame_revive(&mut self) {
-        if self.frames.take_due() {
-            self.window.request_redraw();
-        }
     }
 
     pub fn scroll_by(&mut self, dy: f32) {
@@ -1735,357 +1225,55 @@ impl ConvertWindow {
         let max = (self.files.len() as f32 * FILE_ROW_H - list_h).max(0.0);
         self.scroll = (self.scroll + dy).clamp(0.0, max);
     }
-
-    pub fn over_list(&self, x: f32, y: f32) -> bool {
-        let s = self.scale();
-        let (lx, ly) = (x / s, y / s);
-        (LEFT_X..LEFT_X + LEFT_W).contains(&lx) && (TOP + LIST_TOP..BOTTOM_Y - 14.0).contains(&ly)
-    }
 }
 
 struct Xfade {
     old: Pixmap,
+    base: Option<Pixmap>,
+    new: Option<Pixmap>,
     t0: Instant,
-    fade: Tween,
     seen: f32,
-    cache: Option<Switch>,
-    old_list: Option<Pixmap>,
-}
-
-impl Xfade {
-    fn new(old: Pixmap, now: Instant, seen: f32, old_list: Option<Pixmap>) -> Self {
-        Self { old, t0: now, fade: Self::fade_from(now), seen, cache: None, old_list }
-    }
-
-    fn fade_from(now: Instant) -> Tween {
-        let mut fade = Tween::at(0.0);
-        fade.retarget(1.0, now, crate::settings::PAGE_FADE_MS, EASE_OUT);
-        fade
-    }
-
-    fn look(&self, now: Instant) -> (f32, f32) {
-        let ms = now.saturating_duration_since(self.t0).as_secs_f32() * 1000.0;
-        let rise = crate::settings::PAGE_RISE_PX * (1.0 - bezier(EASE_PAGE, ms / crate::settings::PAGE_RISE_MS));
-        (self.fade.value(now, crate::settings::PAGE_FADE_MS, EASE_OUT), rise)
-    }
-
-    fn restart(&mut self, now: Instant, s: f32, to: usize) {
-        let (fade_in, rise) = self.look(now);
-        let Some(sw) = self.cache.as_mut() else {
-            return;
-        };
-        if sw.restart(self.seen, fade_in, rise, s, to) {
-            self.t0 = now;
-            self.fade = Self::fade_from(now);
-            self.seen = 1.0;
-        }
-    }
-
-    fn over(&self, now: Instant) -> bool {
-        let ms = now.saturating_duration_since(self.t0).as_secs_f32() * 1000.0;
-        self.fade.done(now, crate::settings::PAGE_FADE_MS) && ms >= crate::settings::PAGE_RISE_MS.max(crate::settings::PAGE_FADE_MS)
-    }
-}
-
-struct Switch {
-    base: Pixmap,
-    pages: [((i32, i32), Pixmap); 2],
-    lists: Option<Lists>,
-    to: usize,
-    from: Option<Seen>,
     page: Option<([f32; 4], Vec<String>, usize)>,
     dark: bool,
 }
 
-struct Lists {
-    at: (i32, i32),
-    pics: [Pixmap; 2],
-}
+impl Xfade {
+    fn new(old: Pixmap, t0: Instant, seen: f32) -> Self {
+        Self { old, base: None, new: None, t0, seen, page: None, dark: false }
+    }
 
-struct Seen {
-    pic: ((i32, i32), Pixmap),
-    list: Option<Pixmap>,
-}
+    fn look(&self, now: Instant) -> (f32, f32) {
+        let ms = now.saturating_duration_since(self.t0).as_secs_f32() * 1000.0;
+        (bezier(EASE_OUT, (ms / PAGE_FADE_MS).clamp(0.0, 1.0)), PAGE_RISE_PX * (1.0 - bezier(EASE_PAGE, (ms / PAGE_RISE_MS).clamp(0.0, 1.0))))
+    }
 
-fn by_page<T>(gone: T, came: T, to: usize) -> [T; 2] {
-    if to == 0 { [came, gone] } else { [gone, came] }
-}
-
-impl Switch {
-    fn lay_over(&self, pix: &mut Pixmap, seen: f32, fade_in: f32, rise: f32, s: f32) {
-        pix.data_mut().copy_from_slice(self.base.data());
+    fn composite(&self, pix: &mut Pixmap, new: &Pixmap, fade_in: f32, rise: f32, s: f32) {
         let (out, inn) = through(fade_in);
-        let low = (rise * s).round() as i32;
-        let ((x, y), old) = self.leaving();
-        lay_over(pix, old, x, y, seen * out);
-        let ((x, y), new) = &self.pages[self.to];
-        lay_over(pix, new, *x, *y + low, inn);
-        if let Some(lists) = &self.lists {
-            let (old, new) = (self.leaving_list(lists), &lists.pics[self.to]);
-            let (x, y) = lists.at;
-            let clip = [x, y, x + new.width() as i32, y + new.height() as i32];
-            lay_over_in(pix, old, x, y, seen * out, clip);
-            lay_over_in(pix, new, x, y + low, inn, clip);
+        if self.seen * out > 0.0 {
+            pix.draw_layer(0, 0, &self.old, self.seen * out);
+        }
+        if inn > 0.0 {
+            pix.draw_layer(0, (rise * s).round() as i32, new, inn);
         }
     }
 
-    fn leaving(&self) -> ((i32, i32), &Pixmap) {
-        let (at, pic) = self.from.as_ref().map_or_else(|| &self.pages[1 - self.to], |f| &f.pic);
-        (*at, pic)
-    }
-
-    fn leaving_list<'a>(&'a self, lists: &'a Lists) -> &'a Pixmap {
-        self.from.as_ref().and_then(|f| f.list.as_ref()).unwrap_or(&lists.pics[1 - self.to])
-    }
-
-    fn restart(&mut self, seen: f32, fade_in: f32, rise: f32, s: f32, to: usize) -> bool {
-        let (out, inn) = through(fade_in);
-        let low = (rise * s).round() as i32;
-        let ((lx, ly), old) = self.leaving();
-        let ((ax, ay), new) = &self.pages[self.to];
-        let ay = ay + low;
-        let (ux, uy) = (lx.min(*ax), ly.min(ay));
-        let (uw, uh) = ((lx + old.width() as i32).max(ax + new.width() as i32) - ux, (ly + old.height() as i32).max(ay + new.height() as i32) - uy);
-        let Some(mut shown) = Pixmap::new(uw.max(1) as u32, uh.max(1) as u32) else {
-            return false;
-        };
-        lay_over(&mut shown, old, lx - ux, ly - uy, seen * out);
-        lay_over(&mut shown, new, ax - ux, ay - uy, inn);
-        let ((cx, cy), pic) = crop_opaque(&shown);
-        let list = self.lists.as_ref().and_then(|lists| {
-            let (old, new) = (self.leaving_list(lists), &lists.pics[self.to]);
-            let mut shown = Pixmap::new(new.width(), new.height())?;
-            let clip = [0, 0, new.width() as i32, new.height() as i32];
-            lay_over_in(&mut shown, old, 0, 0, seen * out, clip);
-            lay_over_in(&mut shown, new, 0, low, inn, clip);
-            Some(shown)
-        });
-        self.from = Some(Seen { pic: ((ux + cx, uy + cy), pic), list });
-        self.to = to;
-        true
+    fn over(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.t0).as_secs_f32() * 1000.0 >= PAGE_RISE_MS.max(PAGE_FADE_MS)
     }
 }
-
-const OUT_BY: f32 = 0.45;
-const IN_FROM: f32 = 0.35;
 
 fn through(fade_in: f32) -> (f32, f32) {
     let f = fade_in.clamp(0.0, 1.0);
-    (1.0 - (f / OUT_BY).min(1.0), ((f - IN_FROM) / (1.0 - IN_FROM)).max(0.0))
+    (1.0 - (f / 0.45).min(1.0), ((f - 0.35) / 0.65).max(0.0))
 }
 
-fn lay_over(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32, alpha: f32) {
-    lay_over_in(dst, src, x, y, alpha, [0, 0, dst.width() as i32, dst.height() as i32]);
-}
-
-fn lay_over_in(dst: &mut Pixmap, src: &Pixmap, x: i32, y: i32, alpha: f32, clip: [i32; 4]) {
-    let scale = |px: u32, a: u32| ((((px & 0x00FF_00FF) * a) >> 8) & 0x00FF_00FF) | ((((px >> 8) & 0x00FF_00FF) * a) & 0xFF00_FF00);
-    let a = (alpha.clamp(0.0, 1.0) * 256.0) as u32;
-    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
-    let (sw, sh) = (src.width() as i32, src.height() as i32);
-    let (x0, x1, y0, y1) = (x.max(0).max(clip[0]), (x + sw).min(dw).min(clip[2]), y.max(0).max(clip[1]), (y + sh).min(dh).min(clip[3]));
-    if a == 0 || x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let n = (x1 - x0) as usize * 4;
-    let dst_data = dst.data_mut();
-    for dy in y0..y1 {
-        let from = (((dy - y) * sw + (x0 - x)) * 4) as usize;
-        let to = ((dy * dw + x0) * 4) as usize;
-        for (sp, dp) in src.data()[from..from + n].as_chunks::<4>().0.iter().zip(dst_data[to..to + n].as_chunks_mut::<4>().0.iter_mut()) {
-            let sp = u32::from_le_bytes([sp[0], sp[1], sp[2], sp[3]]);
-            if sp == 0 {
-                continue;
-            }
-            let covered = ((sp >> 24) * a) >> 8;
-            let under = u32::from_le_bytes([dp[0], dp[1], dp[2], dp[3]]);
-            dp.copy_from_slice(&(scale(sp, a) + scale(under, 256 - covered)).to_le_bytes());
-        }
-    }
-}
-
-fn copy_area(dst: &mut Pixmap, src: &Pixmap, area: [u32; 4]) {
-    if dst.width() != src.width() || dst.height() != src.height() {
-        return;
-    }
-    let w = dst.width() as usize;
-    let (x0, x1) = ((area[0] as usize).min(w), ((area[0] + area[2]) as usize).min(w));
-    let (y0, y1) = ((area[1] as usize).min(dst.height() as usize), ((area[1] + area[3]) as usize).min(dst.height() as usize));
-    for y in y0..y1 {
-        let r = (y * w + x0) * 4..(y * w + x1) * 4;
-        dst.data_mut()[r.clone()].copy_from_slice(&src.data()[r]);
-    }
-}
-
-fn crop_opaque(pix: &Pixmap) -> ((i32, i32), Pixmap) {
-    let w = pix.width() as usize;
-    let (mut x0, mut x1, mut y0, mut y1) = (w, 0, usize::MAX, 0);
-    for (y, row) in pix.data().chunks_exact(w * 4).enumerate() {
-        let first = row.as_chunks::<4>().0.iter().position(|p| p[3] != 0);
-        if let Some(first) = first {
-            let last = row.as_chunks::<4>().0.iter().rposition(|p| p[3] != 0).unwrap_or(first);
-            x0 = x0.min(first);
-            x1 = x1.max(last + 1);
-            y0 = y0.min(y);
-            y1 = y + 1;
-        }
-    }
-    if x0 >= x1 {
-        return ((0, 0), Pixmap::new(1, 1).unwrap());
-    }
-    let rect = tiny_skia::IntRect::from_xywh(x0 as i32, y0 as i32, (x1 - x0) as u32, (y1 - y0) as u32);
-    match rect.and_then(|r| pix.clone_rect(r)) {
-        Some(part) => ((x0 as i32, y0 as i32), part),
-        None => ((0, 0), Pixmap::new(1, 1).unwrap()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_seg(body: &mut Pixmap, r: [f32; 4], labels: &[String], v: f32, hv: f32, press: f32, cursor_x: f32, pal: &Pal, semibold: &Text, s: f32) {
-    let id = Transform::identity();
-    if let Some(p) = rrect(r[0], r[1], r[2], r[3], r[3] / 2.0) {
-        body.fill_path(&p, &paint4(pal.field), FillRule::Winding, id, None);
-        let border = if pal.dark { paint([255, 255, 255], 30) } else { paint([20, 32, 64], 34) };
-        body.stroke_path(&p, &border, &Stroke { width: 1.0_f32.max(s * 0.75), ..Default::default() }, id, None);
-    }
-    let seg_w = r[2] / labels.len() as f32;
-    let hl = pressed_rect([r[0] + v * seg_w + 2.0 * s, r[1] + 2.0 * s, seg_w - 4.0 * s, r[3] - 4.0 * s], press);
-    if let Some(p) = rrect(hl[0], hl[1], hl[2], hl[3], hl[3] / 2.0) {
-        body.fill_path(&p, &accent_paint(hl), FillRule::Winding, id, None);
-    }
-    for (i, l) in labels.iter().enumerate() {
-        let seg = [r[0] + i as f32 * seg_w + 2.0 * s, r[1] + 2.0 * s, seg_w - 4.0 * s, r[3] - 4.0 * s];
-        let near = (1.0 - (v - i as f32).abs()).clamp(0.0, 1.0);
-        let hot = hv > 0.0 && ((cursor_x - r[0]) / seg_w).floor().clamp(0.0, (labels.len() - 1) as f32) as usize == i;
-        if hot
-            && near < 1.0
-            && let Some(p) = rrect(seg[0], seg[1], seg[2], seg[3], seg[3] / 2.0)
-        {
-            body.fill_path(&p, &paint([pal.lift[0], pal.lift[1], pal.lift[2]], (pal.lift[3] as f32 * hv * (1.0 - near)) as u8), FillRule::Winding, id, None);
-        }
-        if hot && press > 0.0 && near < 0.5 {
-            press_wash(body, seg, seg[3] / 2.0, press, pal.dark);
-        }
-        let idle = mix(pal.dim, pal.text, if hot { hv * 0.6 } else { 0.0 });
-        let c = mix(idle, [255, 255, 255], near);
-        semibold.draw_centered(body, l, seg[0] + seg[2] / 2.0, seg[1] + seg[3] / 2.0, 11.0 * s, c);
-    }
-}
-
-fn page_bands(lay: &Layout) -> Vec<[f32; 4]> {
-    let mut out = Vec::new();
-    for c in &lay.cards {
-        if c[0] < RIGHT_X - 1.0 {
-            out.push([c[0] - 2.0, c[1] - 2.0, c[2] + 4.0, lay.list[1] - c[1] + 2.0]);
-            out.push([c[0] - 2.0, lay.list[1], c[2] + 4.0, c[1] + c[3] + 2.0 - lay.list[1]]);
-            continue;
-        }
-        let mut rows: Vec<&RowText> = lay.rows.iter().filter(|r| r.x >= c[0] && r.x < c[0] + c[2] && r.y >= c[1] && r.y < c[1] + c[3]).collect();
-        rows.sort_by(|a, b| a.y.total_cmp(&b.y));
-        for (i, r) in rows.iter().enumerate() {
-            let y0 = if i == 0 { c[1] - 2.0 } else { r.y };
-            let y1 = if i + 1 == rows.len() { c[1] + c[3] + 2.0 } else { rows[i + 1].y };
-            out.push([c[0] - 2.0, y0, c[2] + 4.0, y1 - y0]);
-        }
-    }
-    let below = lay.cards.iter().map(|c| c[1] + c[3]).fold(TOP, f32::max) + 2.0;
-    out.push([0.0, below, W, H - below]);
-    out
-}
-
-fn strip_unchanged(old: &mut Pixmap, new: &Pixmap, bands: &[[f32; 4]], s: f32) -> (Vec<u8>, bool) {
-    let (w, h) = (old.width() as usize, old.height() as usize);
-    let mut differs = vec![1u8; w * h];
-    let mut any_same = false;
-    for b in bands {
-        let (x0, x1) = (((b[0] * s).floor().max(0.0) as usize).min(w), (((b[0] + b[2]) * s).ceil().max(0.0) as usize).min(w));
-        let (y0, y1) = (((b[1] * s).floor().max(0.0) as usize).min(h), (((b[1] + b[3]) * s).ceil().max(0.0) as usize).min(h));
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-        let same = (y0..y1).all(|y| old.data()[(y * w + x0) * 4..(y * w + x1) * 4] == new.data()[(y * w + x0) * 4..(y * w + x1) * 4]);
-        if same {
-            any_same = true;
-            for y in y0..y1 {
-                differs[y * w + x0..y * w + x1].fill(0);
-                old.data_mut()[(y * w + x0) * 4..(y * w + x1) * 4].fill(0);
-            }
-        }
-    }
-    (differs, any_same)
-}
-
-fn split_by(body: &Pixmap, differs: &[u8], same: &mut Pixmap, moving: &mut Pixmap) {
-    let dst = same.data_mut().as_chunks_mut::<4>().0.iter_mut().zip(moving.data_mut().as_chunks_mut::<4>().0.iter_mut());
-    for ((px, d), (keep, mv)) in body.data().as_chunks::<4>().0.iter().zip(differs).zip(dst) {
-        if *d == 0 {
-            keep.copy_from_slice(px);
-            mv.fill(0);
-        } else {
-            keep.fill(0);
-            mv.copy_from_slice(px);
-        }
-    }
-}
-
-fn anim(anims: &mut Vec<(Wd, Tween, f32)>, id: Wd, target: f32, ms: f32, ease: crate::settings::Ease, now: Instant) -> (f32, bool) {
+fn anim(anims: &mut Vec<(Wd, Tween)>, id: Wd, target: f32, ms: f32, ease: crate::settings::Ease, now: Instant) -> (f32, bool) {
     let i = match anims.iter().position(|a| a.0 == id) {
         Some(i) => i,
         None => {
-            anims.push((id, Tween::at(target), target));
+            anims.push((id, Tween::at(target)));
             anims.len() - 1
         }
     };
-    let e = &mut anims[i];
-    if (e.2 - target).abs() > f32::EPSILON {
-        e.1.retarget(target, now, ms, ease);
-        e.2 = target;
-    }
-    (e.1.value(now, ms, ease), !e.1.done(now, ms))
-}
-
-fn restart(anims: &mut [(Wd, Tween, f32)], id: Wd, from: f32, now: Instant, ms: f32, ease: crate::settings::Ease) {
-    if let Some(e) = anims.iter_mut().find(|a| a.0 == id) {
-        e.1 = Tween::at(from);
-        e.1.retarget(e.2, now, ms, ease);
-    }
-}
-
-fn forget_unplaced(anims: &mut Vec<(Wd, Tween, f32)>, items: &[Placed]) {
-    anims.retain(|a| items.iter().any(|p| p.id == a.0));
-}
-
-fn update_hovers(hovers: &mut Vec<(Wd, Tween, f32)>, hover: Option<Wd>, now: Instant) -> bool {
-    if let Some(h) = hover.filter(|h| !hovers.iter().any(|a| a.0 == *h)) {
-        hovers.push((h, Tween::at(0.0), 0.0));
-    }
-    let mut moving = false;
-    hovers.retain_mut(|e| {
-        let target = if hover == Some(e.0) { 1.0 } else { 0.0 };
-        if (e.2 - target).abs() > f32::EPSILON {
-            e.1.retarget(target, now, HOVER_MS, EASE_OUT);
-            e.2 = target;
-        }
-        let done = e.1.done(now, HOVER_MS);
-        moving |= !done;
-        !(done && target == 0.0)
-    });
-    moving
-}
-
-fn bar_fill(bar: &mut Option<(usize, Tween, f32)>, batch: usize, frac: f32, now: Instant, motion: bool) -> (f32, bool) {
-    const MS: f32 = crate::settings::PAGE_RISE_MS;
-    let e = match bar {
-        Some(e) if e.0 == batch => e,
-        _ => bar.insert((batch, Tween::at(frac), frac)),
-    };
-    if !motion {
-        *e = (batch, Tween::at(frac), frac);
-        return (frac.clamp(0.0, 1.0), false);
-    }
-    if (e.2 - frac).abs() > f32::EPSILON {
-        e.1.retarget(frac, now, MS, EASE_PAGE);
-        e.2 = frac;
-    }
-    (e.1.value(now, MS, EASE_PAGE).clamp(0.0, 1.0), !e.1.done(now, MS))
+    anims[i].1.step(target, ms, ease, now)
 }

@@ -1,79 +1,84 @@
-use crate::{
-    config::Action,
-    text::{Text, needs_shaping, normalize_display},
-    theme::{Pal, ThemeMode},
-    toolbar::rrect,
-};
+use crate::config::{Action, QUALITY_STEPS, SHELL_MODERN, SHELL_OFF};
+use crate::recfmt::{COUNTDOWN, FPS, MAX_SECS, SCALE};
+use crate::text::{Text, needs_shaping, normalize_display};
+use crate::theme::{Pal, ThemeMode};
+use crate::toolbar::{rrect, rrect4};
 use anyhow::Result;
-use std::{borrow::Cow, num::NonZeroU32, sync::Arc, time::Instant};
-use tiny_skia::{Color, FillRule, GradientStop, LinearGradient, Paint, PathBuilder, Pixmap, PixmapPaint, Point, RadialGradient, Rect, SpreadMode, Stroke, Transform};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use std::{borrow::Cow, cell::Cell, ffi::c_void, num::NonZeroU32};
+use tiny_skia::*;
 use unicode_segmentation::UnicodeSegmentation;
-use winit::{
-    dpi::LogicalSize,
-    event_loop::ActiveEventLoop,
-    keyboard::ModifiersState,
-    platform::windows::WindowAttributesExtWindows,
-    window::{Window, WindowId},
-};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT};
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::BOOL;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::platform::windows::WindowAttributesExtWindows;
+use winit::window::{CursorIcon, Window, WindowId};
 
 const W: f32 = 420.0;
 const MAX_ROWS: usize = 10;
 const H: f32 = CARD_Y + MAX_ROWS as f32 * ROW_H + 48.0;
-const TITLE_H: f32 = 40.0;
+pub(crate) const TITLE_H: f32 = 40.0;
 const TABS_Y: f32 = 46.0;
 const TAB_H: f32 = 26.0;
-const TAB_STEP: f32 = 88.0;
+const TAB_STEP: f32 = 78.0;
+const TAB_W: f32 = 74.0;
 const CARD_X: f32 = 16.0;
 const CARD_W: f32 = W - 2.0 * CARD_X;
 const CARD_Y: f32 = 84.0;
 const ROW_H: f32 = 46.0;
 const CARD_PAD: f32 = 16.0;
-const TABS: [&str; 4] = ["General", "Output", "Recording", "Hotkeys"];
+const TABS: [&str; 5] = ["General", "Output", "Recording", "Privacy", "Hotkeys"];
+pub(crate) const HOTKEYS_TAB: usize = TABS.len() - 1;
 const RESTORE_ROW: (&str, &str) = ("Restore defaults", "Return this page to its original values");
-const THEME_SEG_W: f32 = 50.0;
-const FORMAT_SEG_W: f32 = 40.0;
 const QUALITY_LABEL_W: f32 = 80.0;
 const QUALITY_W: f32 = 206.0;
 
-fn seg_labels(g: usize) -> &'static [&'static str] {
-    match g {
-        0 => &["System", "Dark", "Light"],
-        1 => &["PNG", "JPG", "WebP"],
-        3 => &["GIF", "WebP", "MP4"],
-        4 => &["10", "15", "20", "30", "60"],
-        5 => &["100%", "75%", "50%", "25%"],
-        6 => &["Fast", "Balanced", "Best"],
-        7 => &["Off", "Low", "Medium", "High"],
-        8 => &["Hide", "Show", "Clicks"],
-        9 => &["30 s", "1 min", "5 min", "10 min"],
-        10 => &["Off", "3 s", "5 s", "10 s"],
-        11 => &["Off", "Modern", "Classic"],
-        _ => &[],
-    }
+const PAGE_ROWS: [&[Hit]; 4] = [
+    &[Hit::Autostart, Hit::Seg(0, 0), Hit::ConfigDir, Hit::Nested, Hit::Seg(2, 0)],
+    &[Hit::FileName, Hit::AutoSave, Hit::Seg(1, 0), Hit::Quality, Hit::Lossless, Hit::RememberColors],
+    &[Hit::Seg(3, 0), Hit::Seg(4, 0), Hit::Seg(5, 0), Hit::Seg(6, 0), Hit::Seg(7, 0), Hit::RecDither, Hit::Seg(8, 0), Hit::Seg(9, 0), Hit::Seg(10, 0)],
+    &[Hit::PrivDesktop, Hit::PrivTaskbar, Hit::PrivApps, Hit::Seg(11, 0)],
+];
+
+fn row_count(tab: usize) -> usize {
+    PAGE_ROWS.get(tab).map_or(Action::ALL.len(), |rows| rows.len()) + 1
 }
 
-fn seg_width(g: usize) -> f32 {
-    match g {
-        0 => THEME_SEG_W,
-        1 => FORMAT_SEG_W,
-        3 => 56.0,
-        4 => 40.0,
-        5 => 48.0,
-        6 => 62.0,
-        7 => 50.0,
-        8 => 56.0,
-        11 => 66.0,
-        _ => 50.0,
-    }
-}
-
-fn measure_segs(text: Option<&Text>) -> [f32; SEG_GROUPS] {
-    std::array::from_fn(|g| {
-        let Some(t) = text else { return seg_width(g) };
-        let widest = seg_labels(g).iter().map(|l| t.advance(l, 11.5)).fold(0.0f32, f32::max);
-        (widest + 20.0).ceil().max(40.0)
+fn row_hits(tab: usize) -> impl Iterator<Item = Hit> {
+    (0..row_count(tab)).map(move |row| {
+        match PAGE_ROWS.get(tab) {
+            Some(rows) => rows.get(row).copied(),
+            None => Action::ALL.get(row).copied().map(Hit::Hotkey),
+        }
+        .unwrap_or(Hit::RestoreDefaults)
     })
 }
+
+const SEG_GROUPS: usize = 12;
+
+const SEG_SPEC: [(&[&str], f32); SEG_GROUPS] = [
+    (&["System", "Dark", "Light"], 50.0),
+    (&["PNG", "JPG", "WebP"], 40.0),
+    (&["Off", "Modern", "Classic"], 66.0),
+    (&["GIF", "WebP", "MP4"], 56.0),
+    (&["10", "15", "20", "30", "60"], 40.0),
+    (&["100%", "75%", "50%", "25%"], 48.0),
+    (&["Fast", "Balanced", "Best"], 62.0),
+    (&["Off", "Low", "Medium", "High"], 50.0),
+    (&["Hide", "Show", "Clicks"], 56.0),
+    (&["30 s", "1 min", "5 min", "10 min"], 50.0),
+    (&["Off", "3 s", "5 s", "10 s"], 50.0),
+    (&["Black", "Grey", "White", "Teal"], 50.0),
+];
 
 pub(crate) fn rec_inert(hit: Hit, r: &crate::recfmt::Settings) -> bool {
     match hit {
@@ -83,10 +88,13 @@ pub(crate) fn rec_inert(hit: Hit, r: &crate::recfmt::Settings) -> bool {
     }
 }
 
-fn seg_count(g: usize) -> usize {
-    seg_labels(g).len()
+fn page_inert(tab: usize, hit: Hit, v: &View) -> bool {
+    match tab {
+        2 => rec_inert(hit, &v.rec),
+        3 => matches!(hit, Hit::Seg(11, _)) && !v.privacy.active(),
+        _ => false,
+    }
 }
-const SEG_GROUPS: usize = 12;
 
 pub(crate) const EASE_PAGE: Ease = Ease::Spring(1.0);
 pub(crate) const EASE_PILL: Ease = Ease::Spring(0.85);
@@ -100,9 +108,7 @@ pub(crate) const KNOB_MS: f32 = 480.0;
 pub(crate) const HOVER_MS: f32 = 140.0;
 pub(crate) const DESC_MS: f32 = 260.0;
 const SETTLE_MS: f32 = 760.0;
-const EASE_SETTLE: Ease = Ease::Spring(1.0);
 const FOLLOW_MS: f32 = 220.0;
-const EASE_FOLLOW: Ease = Ease::Spring(1.0);
 const MSG_MS: f32 = 360.0;
 const MSG_RISE: f32 = 6.0;
 const MSG_HOLD_MS: f32 = 3200.0;
@@ -111,7 +117,6 @@ const MSG_OUT_MS: f32 = 320.0;
 const MSG_SWAP_MS: f32 = 160.0;
 const MQ_SPEED: f32 = 34.0;
 const MQ_HOLD: f32 = 1.0;
-const MQ_FRAME_MS: u64 = 33;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
@@ -132,6 +137,9 @@ pub enum Hit {
     ConfigReset,
     SaveDirReset,
     ToolsReset,
+    PrivDesktop,
+    PrivTaskbar,
+    PrivApps,
     RestoreDefaults,
 }
 
@@ -159,6 +167,8 @@ pub struct View {
     pub save_dir_custom: bool,
     pub dark: bool,
     pub rec: crate::recfmt::Settings,
+    pub privacy: crate::privacy::Settings,
+    pub privacy_desc: String,
 }
 
 #[derive(Clone, Copy)]
@@ -167,22 +177,18 @@ pub(crate) enum Ease {
     Bezier(f32, f32, f32, f32),
 }
 
-static MOTION_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MOTION_OFF: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn refresh_motion() -> bool {
-    use windows::{
-        Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW},
-        core::BOOL,
-    };
     let mut on = BOOL(1);
-    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut BOOL as *mut std::ffi::c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok();
+    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut BOOL as *mut c_void), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok();
     let off = ok && !on.as_bool();
-    MOTION_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+    MOTION_OFF.store(off, Ordering::Relaxed);
     !off
 }
 
 pub(crate) fn animations_on() -> bool {
-    !MOTION_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    !MOTION_OFF.load(Ordering::Relaxed)
 }
 
 pub(crate) struct DescFx<K> {
@@ -239,33 +245,19 @@ impl<K: Copy + PartialEq> DescFx<K> {
     pub(crate) fn active(&self, now: Instant) -> bool {
         self.fades.iter().any(|f| Self::progress(f.2, now) < 1.0)
     }
-
-    fn rows(&self, now: Instant) -> Vec<K> {
-        self.fades.iter().filter(|f| Self::progress(f.2, now) < 1.0).map(|f| f.0).collect()
-    }
-}
-
-pub(crate) fn fade_look(p: f32) -> ((f32, f32), (f32, f32)) {
-    let smooth = |x: f32| {
-        let x = x.clamp(0.0, 1.0);
-        x * x * (3.0 - 2.0 * x)
-    };
-    let (gone, come) = (smooth(p / 0.7), smooth((p - 0.15) / 0.85));
-    ((1.0 - gone, 0.0), (come, 2.0 * (1.0 - come)))
-}
-
-pub(crate) fn fade_rect(x: f32, y: f32, px: f32, room: f32, scale: f32) -> [i32; 4] {
-    let pad = (3.0 * scale).ceil();
-    let (left, top) = (x.floor() as i32, y.floor() as i32 - pad as i32);
-    [left, top, left + room.ceil().max(1.0) as i32 + 2, top + (px * 1.9 + pad * 2.0).ceil().max(1.0) as i32]
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fade_text(t: &Text, pix: &mut Pixmap, from: &str, to: &str, p: f32, x: f32, y: f32, px: f32, room: f32, color: [u8; 3], scale: f32) {
-    let r = fade_rect(x, y, px, room, scale);
     let pad = (3.0 * scale).ceil();
-    let (old, new) = fade_look(p);
-    for (text, (alpha, drift)) in [(from, old), (to, new)] {
+    let (left, top) = (x.floor() as i32, y.floor() as i32 - pad as i32);
+    let r = [left, top, left + room.ceil().max(1.0) as i32 + 2, top + (px * 1.9 + pad * 2.0).ceil().max(1.0) as i32];
+    let smooth = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        v * v * (3.0 - 2.0 * v)
+    };
+    let (gone, come) = (smooth(p / 0.7), smooth((p - 0.15) / 0.85));
+    for (text, (alpha, drift)) in [(from, (1.0 - gone, 0.0)), (to, (come, 2.0 * (1.0 - come)))] {
         if alpha <= 0.0 || text.is_empty() {
             continue;
         }
@@ -273,7 +265,7 @@ pub(crate) fn fade_text(t: &Text, pix: &mut Pixmap, from: &str, to: &str, p: f32
             return;
         };
         t.draw(&mut layer, text, x - x.floor(), y - y.floor() + pad + drift * scale, px, color);
-        pix.draw_pixmap(r[0], r[1], layer.as_ref(), &PixmapPaint { opacity: alpha.min(1.0), ..Default::default() }, Transform::identity(), None);
+        pix.draw_layer(r[0], r[1], &layer, alpha.min(1.0));
     }
 }
 
@@ -317,49 +309,65 @@ impl Tween {
         self.t0 = now;
     }
 
+    pub(crate) fn target_differs(&self, target: f32) -> bool {
+        (self.to - target).abs() > f32::EPSILON
+    }
+
+    pub(crate) fn step(&mut self, target: f32, ms: f32, ease: Ease, now: Instant) -> (f32, bool) {
+        if self.target_differs(target) {
+            self.retarget(target, now, ms, ease);
+        }
+        (self.value(now, ms, ease), !self.done(now, ms))
+    }
+
+    pub(crate) fn restart_from(&mut self, from: f32, now: Instant, ms: f32, ease: Ease) {
+        let target = self.to;
+        *self = Self::at(from);
+        self.retarget(target, now, ms, ease);
+    }
+
+    fn drive(&mut self, ready: bool, to: f32, now: Instant, ms: f32, ease: Ease) {
+        if !ready {
+            *self = Self::at(to);
+        } else if self.to != to {
+            self.retarget(to, now, ms, ease);
+        }
+    }
+
     fn progress(&self, now: Instant, ms: f32) -> f32 {
         (now.saturating_duration_since(self.t0).as_secs_f32() * 1000.0 / ms).clamp(0.0, 1.0)
     }
 
     fn at_progress(&self, t: f32, ms: f32, ease: Ease) -> f32 {
         let carried = match ease {
-            Ease::Spring(zeta) => self.vel * ms * spring_kick(zeta, t),
+            Ease::Spring(zeta) => self.vel * ms * spring(zeta, t, true),
             Ease::Bezier(..) => 0.0,
         };
         self.from + (self.to - self.from) * bezier(ease, t) + carried
     }
 }
 
-const SPRING_K: f32 = 8.0;
-
-fn spring(zeta: f32, t: f32) -> f32 {
-    const K: f32 = SPRING_K;
+fn spring(zeta: f32, t: f32, kick: bool) -> f32 {
+    const K: f32 = 8.0;
     if t <= 0.0 || t >= 1.0 {
-        return t.clamp(0.0, 1.0);
+        return if kick { 0.0 } else { t.clamp(0.0, 1.0) };
     }
     if zeta >= 0.999 {
         let a = K * t;
-        return 1.0 - (1.0 + a) * (-a).exp();
+        return if kick { t * (-a).exp() } else { 1.0 - (1.0 + a) * (-a).exp() };
     }
     let wd = K / zeta * (1.0 - zeta * zeta).sqrt();
-    1.0 - (-K * t).exp() * ((wd * t).cos() + K / wd * (wd * t).sin())
-}
-
-fn spring_kick(zeta: f32, t: f32) -> f32 {
-    const K: f32 = SPRING_K;
-    if t <= 0.0 || t >= 1.0 {
-        return 0.0;
+    let env = (-K * t).exp();
+    if kick {
+        env * (wd * t).sin() / wd
+    } else {
+        1.0 - env * ((wd * t).cos() + K / wd * (wd * t).sin())
     }
-    if zeta >= 0.999 {
-        return t * (-K * t).exp();
-    }
-    let wd = K / zeta * (1.0 - zeta * zeta).sqrt();
-    (-K * t).exp() * (wd * t).sin() / wd
 }
 
 pub(crate) fn bezier(ease: Ease, t: f32) -> f32 {
     let (x1, y1, x2, y2) = match ease {
-        Ease::Spring(zeta) => return spring(zeta, t),
+        Ease::Spring(zeta) => return spring(zeta, t, false),
         Ease::Bezier(x1, y1, x2, y2) => (x1, y1, x2, y2),
     };
     if t <= 0.0 || t >= 1.0 {
@@ -386,6 +394,32 @@ const PRESS_MAX_MS: f32 = 1500.0;
 
 fn press_phase(target: f32) -> (f32, Ease) {
     if target > 0.5 { (PRESS_MS, EASE_OUT) } else { (RELEASE_MS, EASE_RELEASE) }
+}
+
+fn step_tweens<K: Copy + PartialEq>(items: &mut Vec<(K, Tween, f32)>, want: Option<K>, now: Instant, phase: impl Fn(f32) -> (f32, Ease)) -> bool {
+    if let Some(k) = want.filter(|k| !items.iter().any(|e| e.0 == *k)) {
+        items.push((k, Tween::at(0.0), 0.0));
+    }
+    let mut moving = false;
+    items.retain_mut(|e| {
+        let target = if want == Some(e.0) { 1.0 } else { 0.0 };
+        if (e.2 - target).abs() > f32::EPSILON {
+            let (ms, ease) = phase(target);
+            e.1.retarget(target, now, ms, ease);
+            e.2 = target;
+        }
+        let done = e.1.done(now, phase(e.2).0);
+        moving |= !done;
+        !(done && target == 0.0)
+    });
+    moving
+}
+
+fn tween_value<K: PartialEq>(items: &[(K, Tween, f32)], key: &K, now: Instant, phase: impl Fn(f32) -> (f32, Ease)) -> f32 {
+    items.iter().find(|e| e.0 == *key).map_or(0.0, |e| {
+        let (ms, ease) = phase(e.2);
+        e.1.value(now, ms, ease)
+    })
 }
 
 pub(crate) struct Presses<K> {
@@ -434,29 +468,11 @@ impl<K: Copy + PartialEq> Presses<K> {
         if want.is_none() {
             self.down = None;
         }
-        if let Some(k) = want.filter(|k| !self.fx.iter().any(|e| e.0 == *k)) {
-            self.fx.push((k, Tween::at(0.0), 0.0));
-        }
-        let mut moving = false;
-        self.fx.retain_mut(|e| {
-            let target = if want == Some(e.0) { 1.0 } else { 0.0 };
-            if (e.2 - target).abs() > f32::EPSILON {
-                let (ms, ease) = press_phase(target);
-                e.1.retarget(target, now, ms, ease);
-                e.2 = target;
-            }
-            let done = e.1.done(now, press_phase(e.2).0);
-            moving |= !done;
-            !(done && target == 0.0)
-        });
-        moving || self.down.is_some_and(|(_, _, up)| up.is_some())
+        step_tweens(&mut self.fx, want, now, press_phase) || self.down.is_some_and(|(_, _, up)| up.is_some())
     }
 
     pub(crate) fn value(&self, k: &K, now: Instant) -> f32 {
-        self.fx.iter().find(|e| e.0 == *k).map_or(0.0, |e| {
-            let (ms, ease) = press_phase(e.2);
-            e.1.value(now, ms, ease)
-        })
+        tween_value(&self.fx, k, now, press_phase)
     }
 }
 
@@ -474,78 +490,44 @@ pub(crate) fn press_wash(pix: &mut Pixmap, r: [f32; 4], radius: f32, p: f32, dar
         return;
     };
     let c = if dark { paint([255, 255, 255], a) } else { paint([10, 24, 64], a) };
-    pix.fill_path(&path, &c, FillRule::Winding, Transform::identity(), None);
-}
-
-fn quality_name(en: f32, step: usize) -> (Option<usize>, f32) {
-    if en >= 0.5 { (Some(step), (2.0 * en - 1.0).clamp(0.0, 1.0)) } else { (None, (1.0 - 2.0 * en).clamp(0.0, 1.0)) }
-}
-
-fn quality_of(pos: f32) -> u8 {
-    let steps = crate::config::QUALITY_STEPS;
-    steps[(pos.round() as usize).min(steps.len() - 1)].1
-}
-
-fn magnetic(pos: f32) -> f32 {
-    let n = pos.round();
-    let d = pos - n;
-    let x = (2.0 * d.abs()).min(1.0);
-    let pull = 1.0 - x * x * (3.0 - 2.0 * x);
-    n + d * (1.0 - pull * pull)
+    pix.fill_p(&path, &c);
 }
 
 struct Knob {
     pos: Tween,
     ms: f32,
     ease: Ease,
-    rest: f32,
-    goal: f32,
     held: bool,
 }
 
 impl Knob {
     fn at(v: f32) -> Self {
-        Self { pos: Tween::at(v), ms: SETTLE_MS, ease: EASE_SETTLE, rest: v, goal: v, held: false }
-    }
-
-    fn value(&self, now: Instant) -> f32 {
-        self.pos.value(now, self.ms, self.ease)
-    }
-
-    fn moving(&self, now: Instant) -> bool {
-        !self.pos.done(now, self.ms)
-    }
-
-    fn go(&mut self, to: f32, now: Instant, ms: f32, ease: Ease) {
-        self.pos.retarget(to, now, self.ms, self.ease);
-        self.ms = ms;
-        self.ease = ease;
+        Self { pos: Tween::at(v), ms: SETTLE_MS, ease: EASE_PAGE, held: false }
     }
 
     fn frame(&mut self, now: Instant, ready: bool, rest: f32, pointer: Option<f32>) {
-        if let Some(p) = pointer {
-            let goal = magnetic(p);
-            if !self.held || goal != self.goal {
-                self.go(goal, now, FOLLOW_MS, EASE_FOLLOW);
-            }
-            self.goal = goal;
-            self.held = true;
+        let next = if let Some(p) = pointer {
+            let (n, d) = (p.round(), p - p.round());
+            let x = (2.0 * d.abs()).min(1.0);
+            let pull = 1.0 - x * x * (3.0 - 2.0 * x);
+            Some((n + d * (1.0 - pull * pull), FOLLOW_MS, true))
         } else if !ready {
-            *self = Knob::at(rest);
-        } else if self.held || self.rest != rest {
-            self.go(rest, now, SETTLE_MS, EASE_SETTLE);
-            self.held = false;
+            *self = Self::at(rest);
+            None
+        } else {
+            Some((rest, SETTLE_MS, false))
+        };
+        if let Some((to, ms, held)) = next {
+            if self.held != held || self.pos.to != to {
+                self.pos.retarget(to, now, self.ms, self.ease);
+                (self.ms, self.ease) = (ms, EASE_PAGE);
+            }
+            self.held = held;
         }
-        self.rest = rest;
     }
 }
 
 impl SettingsWindow {
-    fn page_at_rest(&self, now: Instant, s: f32) -> bool {
-        let (fade_in, rise) = self.pages.look(self.tab, now);
-        fade_in >= 1.0 && (rise * s).round() == 0.0 && (0..TABS.len()).filter(|k| *k != self.tab).all(|k| self.pages.look(k, now).0 <= 0.0)
-    }
-
     pub fn say(&mut self, text: &str, is_error: bool) {
         self.message = Some((text.to_string(), is_error));
         self.msg_seen = None;
@@ -558,149 +540,43 @@ impl SettingsWindow {
             return None;
         }
         let (_, t0) = self.msg_seen.as_ref()?;
-        let at = msg_fade_start(*t0, if *is_err { MSG_HOLD_ERR_MS } else { MSG_HOLD_MS }, self.hint_end);
+        let at = msg_fade_start(*t0, *is_err, self.hint_end);
         let now = Instant::now();
-        if overdue(at, now, &mut self.fade_woken) {
+        if now >= at && self.fade_woken != Some(at) {
+            self.fade_woken = Some(at);
             self.window.request_redraw();
         }
         (at > now).then_some(at)
     }
 
-    pub fn frame_wake(&mut self) -> Option<Instant> {
-        frame_wake(&mut self.frames, &self.window)
-    }
-
-    pub fn frame_revive(&mut self) {
-        if self.frames.take_due() {
-            self.window.request_redraw();
-        }
-    }
-
     pub fn marquee_wake(&mut self) -> Option<Instant> {
-        let at = self.mq_next?;
-        if at > Instant::now() {
-            return Some(at);
-        }
-        self.mq_next = None;
-        self.window.request_redraw();
-        None
+        PanelBase::wake_slot(&self.base.window, &mut self.mq_next)
     }
 }
 
-fn msg_fade_start(t0: Instant, hold_ms: f32, hint_end: Option<Instant>) -> Instant {
-    let held = t0 + std::time::Duration::from_secs_f32(hold_ms / 1000.0);
+fn msg_fade_start(t0: Instant, is_err: bool, hint_end: Option<Instant>) -> Instant {
+    let hold_ms = if is_err { MSG_HOLD_ERR_MS } else { MSG_HOLD_MS };
+    let held = t0 + Duration::from_secs_f32(hold_ms / 1000.0);
     hint_end.map_or(held, |end| held.max(end))
 }
 
-fn msg_out(start: Instant, now: Instant, from: &mut Option<Instant>, motion: bool) -> f32 {
-    if now < start {
-        *from = None;
-        return 0.0;
-    }
-    if !motion {
-        return 1.0;
-    }
-    let from = *from.get_or_insert(now);
-    (now.saturating_duration_since(from).as_secs_f32() * 1000.0 / MSG_OUT_MS).min(1.0)
-}
+pub(crate) struct HoverFades<K>(Vec<(K, Tween, f32)>);
 
-fn retire_line(leaving: &mut Vec<(String, bool, f32, f32, Instant)>, shown: Option<(String, bool, f32, f32)>, now: Instant) {
-    if let Some((m, is_err, opacity, y)) = shown {
-        leaving.push((m, is_err, opacity, y, now));
-    }
-    leaving.retain(|l| swap_k(l.4, now) < 1.0);
-}
-
-fn swap_k(t0: Instant, now: Instant) -> f32 {
-    now.saturating_duration_since(t0).as_secs_f32() * 1000.0 / MSG_SWAP_MS
-}
-
-fn overdue(at: Instant, now: Instant, answered: &mut Option<Instant>) -> bool {
-    if at > now || *answered == Some(at) {
-        return false;
-    }
-    *answered = Some(at);
-    true
-}
-
-struct Pages {
-    fade: [Tween; TABS.len()],
-    rise: [Tween; TABS.len()],
-}
-
-impl Pages {
-    fn new(tab: usize) -> Self {
-        Self { fade: std::array::from_fn(|k| Tween::at(if k == tab { 1.0 } else { 0.0 })), rise: [Tween::at(0.0); TABS.len()] }
+impl<K: Copy + PartialEq> HoverFades<K> {
+    pub(crate) fn new() -> Self {
+        Self(Vec::new())
     }
 
-    fn switch(&mut self, from: usize, to: usize, now: Instant) {
-        self.fade[from].retarget(0.0, now, PAGE_FADE_MS, EASE_OUT);
-        if self.fade[to].value(now, PAGE_FADE_MS, EASE_OUT) < 0.5 {
-            self.rise[to] = Tween::at(PAGE_RISE_PX);
-        }
-        self.rise[to].retarget(0.0, now, PAGE_RISE_MS, EASE_PAGE);
-        self.fade[to].retarget(1.0, now, PAGE_FADE_MS, EASE_OUT);
+    pub(crate) fn update(&mut self, hover: Option<K>, now: Instant) -> bool {
+        step_tweens(&mut self.0, hover, now, |_| (HOVER_MS, EASE_OUT))
     }
 
-    fn look(&self, k: usize, now: Instant) -> (f32, f32) {
-        (self.fade[k].value(now, PAGE_FADE_MS, EASE_OUT).clamp(0.0, 1.0), self.rise[k].value(now, PAGE_RISE_MS, EASE_PAGE))
-    }
-
-    fn moving(&self, now: Instant) -> bool {
-        self.fade.iter().any(|t| !t.done(now, PAGE_FADE_MS)) || self.rise.iter().any(|t| !t.done(now, PAGE_RISE_MS))
+    pub(crate) fn value(&self, key: &K, now: Instant) -> f32 {
+        tween_value(&self.0, key, now, |_| (HOVER_MS, EASE_OUT))
     }
 }
 
-struct HoverFades(Vec<(Hit, Tween)>);
-
-impl HoverFades {
-    fn moved(&mut self, from: Option<Hit>, to: Option<Hit>, now: Instant) {
-        for (hit, goal) in [(from, 0.0), (to, 1.0)] {
-            let Some(hit) = hit else { continue };
-            match self.0.iter_mut().find(|(h, _)| *h == hit) {
-                Some((_, t)) => t.retarget(goal, now, HOVER_MS, EASE_OUT),
-                None if goal > 0.0 => {
-                    let mut t = Tween::at(0.0);
-                    t.retarget(goal, now, HOVER_MS, EASE_OUT);
-                    self.0.push((hit, t));
-                }
-                None => {}
-            }
-        }
-    }
-
-    fn value(&self, hit: &Hit, now: Instant) -> f32 {
-        self.0.iter().find(|(h, _)| h == hit).map_or(0.0, |(_, t)| t.value(now, HOVER_MS, EASE_OUT))
-    }
-
-    fn step(&mut self, now: Instant) -> bool {
-        self.0.retain(|(_, t)| !t.done(now, HOVER_MS) || t.value(now, HOVER_MS, EASE_OUT) > 0.0);
-        self.0.iter().any(|(_, t)| !t.done(now, HOVER_MS))
-    }
-}
-
-enum Damage {
-    Whole,
-    Part([i32; 4]),
-    Nothing,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum LiveId {
-    Tabs,
-    Close,
-    Scroll(usize),
-    Fade(usize),
-    Control(Hit),
-    Status,
-}
-
-struct Live {
-    id: LiveId,
-    area: [i32; 4],
-    sig: u64,
-}
-
+#[derive(Clone)]
 struct Line {
     msg: String,
     is_err: bool,
@@ -708,238 +584,383 @@ struct Line {
     y: f32,
 }
 
-struct Scroll {
-    row: usize,
-    desc: String,
-    x: f32,
-    y: f32,
-    room: f32,
-    off: f32,
-    over: f32,
-    color: [u8; 3],
-}
-
-struct Fade {
-    row: usize,
-    from: String,
-    to: String,
-    p: f32,
-    x: f32,
-    y: f32,
-    room: f32,
-    color: [u8; 3],
-}
-
-struct Still {
-    pix: Pixmap,
-    tab: usize,
-    scale: f32,
-    dark: bool,
-    view: View,
-    listening: Option<Action>,
-    scrolling: Vec<usize>,
-    text: bool,
-    semibold: bool,
-}
-
-impl Still {
-    #[allow(clippy::too_many_arguments)]
-    fn fits(&self, tab: usize, size: (u32, u32), scale: f32, dark: bool, view: &View, listening: Option<Action>, scrolling: &[usize], text: bool, semibold: bool) -> bool {
-        (self.pix.width(), self.pix.height()) == size
-            && self.tab == tab
-            && self.scale == scale
-            && self.dark == dark
-            && self.listening == listening
-            && self.scrolling == scrolling
-            && self.text == text
-            && self.semibold == semibold
-            && self.view.alike(view, tab)
-    }
-}
-
-impl View {
-    fn alike(&self, other: &View, tab: usize) -> bool {
-        if self == other {
-            return true;
-        }
-        tab != 1 && self.file_preview != other.file_preview && {
-            let mut same = self.clone();
-            same.file_preview.clone_from(&other.file_preview);
-            same == *other
-        }
-    }
-}
-
-struct Sig(u64);
-
-impl Sig {
-    fn new(kind: u64) -> Self {
-        Sig(0xcbf29ce484222325).u(kind)
-    }
-
-    fn u(self, v: u64) -> Self {
-        let mut h = self.0;
-        for b in v.to_le_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        Sig(h)
-    }
-
-    fn f(self, v: f32) -> Self {
-        self.u(v.to_bits() as u64)
-    }
-
-    fn b(self, v: bool) -> Self {
-        self.u(v as u64)
-    }
-}
-
-fn is_empty(a: [i32; 4]) -> bool {
-    a[2] <= a[0] || a[3] <= a[1]
-}
-
-fn cover(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+pub(crate) fn cover(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
-fn meets(a: [i32; 4], b: [i32; 4]) -> bool {
-    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+pub(crate) fn panel_rows((width, height): (u32, u32), r: [i32; 4]) -> impl Iterator<Item = std::ops::Range<usize>> + Clone {
+    let [x0, y0, x1, y1] = r.map(|edge| edge.max(0) as usize);
+    let w = width as usize;
+    let x1 = x1.min(w);
+    let end = if x0 < x1 { y1.min(height as usize) } else { y0 };
+    (y0..end).map(move |y| y * w + x0..y * w + x1)
 }
 
-fn restore(dst: &mut Pixmap, src: &Pixmap, r: [i32; 4]) {
-    let w = dst.width() as usize;
-    let (x0, x1) = (r[0].max(0) as usize, (r[2].max(0) as usize).min(w));
-    if x0 >= x1 {
-        return;
-    }
-    let rows = r[1].max(0) as usize..(r[3].max(0) as usize).min(dst.height() as usize);
-    let from = src.data();
-    let to = dst.data_mut();
-    for y in rows {
-        to[(y * w + x0) * 4..(y * w + x1) * 4].copy_from_slice(&from[(y * w + x0) * 4..(y * w + x1) * 4]);
+pub(crate) fn restore(dst: &mut Pixmap, src: &Pixmap, r: [i32; 4]) {
+    let rows = panel_rows((dst.width(), dst.height()), r);
+    let from = src.data().as_chunks::<4>().0;
+    let to = dst.data_mut().as_chunks_mut::<4>().0;
+    for row in rows {
+        to[row.clone()].copy_from_slice(&from[row]);
     }
 }
 
-fn to_argb(dst: &mut [u32], pix: &Pixmap, r: [i32; 4]) {
-    let w = pix.width() as usize;
-    let (x0, x1) = (r[0].max(0) as usize, (r[2].max(0) as usize).min(w));
-    if x0 >= x1 {
-        return;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommonEv {
+    None,
+    Close,
+    Handled,
+    Redraw,
+    Dragged,
+}
+
+pub struct PanelBase {
+    pub window: Arc<Window>,
+    pub(crate) surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    pub(crate) acrylic: bool,
+    pub(crate) pal: Pal,
+    pub(crate) semibold: Option<Arc<Text>>,
+    pub(crate) bg: Option<Pixmap>,
+    pub(crate) canvas: Option<Pixmap>,
+    pub(crate) frames: FrameClock,
+    pub(crate) opening: Option<Opening>,
+    pub(crate) icon: Option<(u32, Pixmap)>,
+    pub cursor: (f32, f32),
+    pub mods: ModifiersState,
+}
+
+impl PanelBase {
+    pub(crate) fn new(el: &ActiveEventLoop, w: f32, h: f32, dark: bool) -> Result<Self> {
+        let window = Arc::new(
+            el.create_window(
+                crate::app_window_attributes()
+                    .with_title("Snipping")
+                    .with_inner_size(LogicalSize::new(w as f64, h as f64))
+                    .with_resizable(false)
+                    .with_decorations(false)
+                    .with_undecorated_shadow(true)
+                    .with_maximized(false)
+                    .with_visible(false),
+            )?,
+        );
+        crate::set_window_class_icon(&window);
+        set_dwm_attr(&window, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
+        set_dwm_attr(&window, DWMWA_USE_IMMERSIVE_DARK_MODE, &BOOL::from(dark));
+        let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
+        let acrylic = crate::hwnd_of(&window).is_some_and(|hwnd| {
+            set_dwm_attr(&window, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_TRANSIENTWINDOW) && unsafe { DwmExtendFrameIntoClientArea(hwnd, &m) }.is_ok()
+        });
+        let mut cursor = POINT::default();
+        let have_cursor = unsafe { GetCursorPos(&mut cursor) }.is_ok();
+        let under_cursor = el.available_monitors().find(|m| {
+            let (p, s) = (m.position(), m.size());
+            have_cursor && cursor.x >= p.x && cursor.x < p.x + s.width as i32 && cursor.y >= p.y && cursor.y < p.y + s.height as i32
+        });
+        if let Some(mon) = under_cursor.or_else(|| el.primary_monitor()) {
+            let (p, s, sz) = (mon.position(), mon.size(), window.outer_size());
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(p.x + (s.width as i32 - sz.width as i32) / 2, p.y + (s.height as i32 - sz.height as i32) / 2));
+        }
+        let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(Self {
+            window,
+            surface,
+            acrylic,
+            pal: Pal::new(dark),
+            semibold: Text::load_semibold(),
+            bg: None,
+            canvas: None,
+            frames: FrameClock::default(),
+            opening: None,
+            icon: None,
+            cursor: (0.0, 0.0),
+            mods: ModifiersState::empty(),
+        })
     }
-    let rows = r[1].max(0) as usize..(r[3].max(0) as usize).min(pix.height() as usize);
-    for y in rows {
-        let src = &pix.data()[(y * w + x0) * 4..(y * w + x1) * 4];
-        for (d, s) in dst[y * w + x0..y * w + x1].iter_mut().zip(src.as_chunks::<4>().0) {
-            *d = (s[3] as u32) << 24 | (s[0] as u32) << 16 | (s[1] as u32) << 8 | s[2] as u32;
+
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    pub fn show(&self) {
+        self.window.set_visible(true);
+        if let Some(hwnd) = crate::hwnd_of(&self.window) {
+            unsafe {
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                let new = style & !(WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0);
+                if new != style {
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, new as isize);
+                    let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn scale(&self) -> f32 {
+        self.window.scale_factor() as f32
+    }
+
+    pub(crate) fn scale_rect(&self, r: [f32; 4]) -> [f32; 4] {
+        let s = self.scale();
+        [r[0] * s, r[1] * s, r[2] * s, r[3] * s]
+    }
+
+    pub(crate) fn in_title_bar(&self, y: f32, over_close: bool) -> bool {
+        y < TITLE_H * self.scale() && !over_close
+    }
+
+    pub(crate) fn common_event(&mut self, ev: &WindowEvent, hover_close: bool) -> (bool, CommonEv) {
+        use WindowEvent::*;
+        let interrupt = self.opening.is_some()
+            && match ev {
+                MouseInput { state: ElementState::Pressed, .. } | MouseWheel { .. } | DroppedFile(_) => true,
+                KeyboardInput { event, is_synthetic: false, .. } => {
+                    event.state == ElementState::Pressed
+                        && !matches!(event.logical_key, Key::Named(NamedKey::Alt | NamedKey::AltGraph | NamedKey::Control | NamedKey::Shift | NamedKey::Super | NamedKey::Meta))
+                }
+                _ => false,
+            };
+        if interrupt {
+            self.finish_opening();
+        }
+        let kind = match ev {
+            CloseRequested => CommonEv::Close,
+            RedrawRequested if !self.frames.allow() => CommonEv::Handled,
+            RedrawRequested | Resized(_) => CommonEv::Redraw,
+            ModifiersChanged(m) => { self.mods = m.state(); CommonEv::Handled }
+            MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if self.in_title_bar(self.cursor.1, hover_close) => {
+                let _ = self.window.drag_window();
+                CommonEv::Dragged
+            }
+            _ => CommonEv::None,
+        };
+        (interrupt, kind)
+    }
+
+    pub(crate) fn set_pointer(&self, any: bool, text: bool) {
+        self.window.set_cursor(if text {
+            CursorIcon::Text
+        } else if any {
+            CursorIcon::Pointer
+        } else {
+            CursorIcon::Default
+        });
+    }
+
+    pub(crate) fn paint_chrome(&self, pix: &mut Pixmap, title: &str, (w, hv, pr): (f32, f32, f32), text: Option<&Text>) {
+        pix.data_mut().copy_from_slice(self.bg.as_ref().unwrap().data());
+        let s = self.scale();
+        if let Some((_, icon)) = &self.icon {
+            pix.draw_layer((14.0 * s).round() as i32, ((TITLE_H - 16.0) / 2.0 * s).round() as i32, icon, 1.0);
+        }
+        if let Some(t) = self.semibold.as_deref().or(text) {
+            t.draw(pix, title, 38.0 * s, (TITLE_H / 2.0 - 8.5) * s, 12.5 * s, self.pal.dim);
+        }
+        let r = [(w - 40.0) * s, 6.0 * s, 28.0 * s, 28.0 * s];
+        let (cx, cy, glow) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, hv + 0.8 * pr.clamp(0.0, 1.0));
+        if glow > 0.0 {
+            let [lr, lg, lb, la] = self.pal.lift;
+            let a = (la as f32 * glow).min(255.0) as u8;
+            pix.fill_circle(cx, cy, r[2] / 2.0 * (1.0 - 0.1 * pr), &paint([lr, lg, lb], a));
+        }
+        let c = mix(self.pal.dim, self.pal.text, hv.max(pr.clamp(0.0, 1.0)));
+        stroke_cross(pix, [cx, cy], 4.5 * s * (1.0 - 0.15 * pr), c, &cap_stroke(1.4 * s));
+    }
+
+    pub(crate) fn prepare_paint(&mut self, dark: bool, (w, h): (u32, u32)) {
+        if self.pal.dark != dark {
+            self.pal = Pal::new(dark);
+            self.bg = None;
+            set_dwm_attr(&self.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &BOOL::from(dark));
+        }
+        crate::theme::set_ui_dark(self.pal.dark);
+        if self.bg.as_ref().is_none_or(|p| p.width() != w || p.height() != h) {
+            self.bg = render_background(w, h, self.acrylic, &self.pal);
+        }
+        let icon_px = (16.0 * self.scale()).round() as u32;
+        if self.icon.as_ref().is_none_or(|(px, _)| *px != icon_px) {
+            self.icon = Some((icon_px, crate::icon::render(icon_px)));
+        }
+    }
+
+    pub(crate) fn blit(&mut self, pix: &Pixmap) -> bool {
+        let (Some(w), Some(h)) = (NonZeroU32::new(pix.width()), NonZeroU32::new(pix.height())) else {
+            return false;
+        };
+        if self.surface.resize(w, h).is_ok()
+            && let Ok(mut buf) = self.surface.buffer_mut()
+        {
+            for (dst, &[r, g, b, a]) in buf.iter_mut().zip(pix.data().as_chunks::<4>().0) {
+                *dst = u32::from_be_bytes([a, r, g, b]);
+            }
+            return buf.present().is_ok();
+        }
+        false
+    }
+
+    pub(crate) fn begin_opening(&mut self) {
+        self.finish_opening();
+        self.opening = Opening::begin(self.window.clone(), |t| self.present_phase(t, false));
+    }
+
+    pub(crate) fn finish_opening(&mut self) {
+        self.opening = None;
+    }
+
+    pub(crate) fn draw_opening(&mut self) -> bool {
+        let Some(opening) = self.opening.take() else {
+            return false;
+        };
+        let size = self.window.inner_size();
+        if self.canvas.as_ref().is_none_or(|p| p.width() != size.width || p.height() != size.height) {
+            return false;
+        }
+        if opening.step(|t| self.present_phase(t, false)) {
+            self.opening = Some(opening);
+        }
+        true
+    }
+
+    pub(crate) fn close_animated(&mut self) {
+        self.finish_opening();
+        refresh_motion();
+        let window = self.window.clone();
+        let Some(hwnd) = crate::hwnd_of(&window) else { return };
+        set_ex_layered(hwnd, true);
+        set_layered_alpha(hwnd, 255);
+        let mut frame = None;
+        let t0 = Instant::now();
+        loop {
+            let k = if animations_on() { (t0.elapsed().as_secs_f32() * 1000.0 / WINDOW_CLOSE_MS).min(1.0) } else { 1.0 };
+            set_layered_alpha(hwnd, ((1.0 - bezier(EASE_CLOSE, k.clamp(0.0, 1.0))) * 255.0).round() as u8);
+            if k >= 1.0 {
+                break;
+            }
+            self.present_phase(k, true);
+            wait_frame(&mut frame);
+        }
+        cloak(&window, true);
+    }
+
+    fn present_phase(&mut self, t: f32, close: bool) {
+        let Some(pix) = self.canvas.take() else {
+            return;
+        };
+        let s = self.scale();
+        if close {
+            if t > 0.0 {
+                let (w, h) = (pix.width() as usize, pix.height() as usize);
+                let rise = ((CLOSE_RISE_PX * s * bezier(EASE_CLOSE, t.clamp(0.0, 1.0))).round() as usize).min(h);
+                if let Some(mut out) = Pixmap::new(pix.width(), pix.height()) {
+                    let row = w * 4;
+                    out.data_mut()[..(h - rise) * row].copy_from_slice(&pix.data()[rise * row..]);
+                    if let Some(back) = self.bg.as_ref().filter(|b| b.width() == pix.width() && b.height() == pix.height()) {
+                        out.data_mut()[(h - rise) * row..].copy_from_slice(&back.data()[(h - rise) * row..]);
+                    }
+                    self.blit(&out);
+                }
+            }
+        } else {
+            let frame = (t < 1.0).then(|| crate::menu::unfold(&pix, t, (0.0, 0.0), s)).flatten();
+            self.blit(frame.as_ref().unwrap_or(&pix));
+        }
+        self.canvas = Some(pix);
+    }
+
+    pub(crate) fn wake_slot(window: &Window, slot: &mut Option<Instant>) -> Option<Instant> {
+        let at = (*slot)?;
+        if at > Instant::now() {
+            return Some(at);
+        }
+        *slot = None;
+        window.request_redraw();
+        None
+    }
+
+    pub fn frame_wake(&mut self) -> Option<Instant> {
+        Self::wake_slot(&self.window, &mut self.frames.due)
+    }
+
+    pub fn frame_revive(&mut self) {
+        if self.frames.due.take().is_some() {
+            self.window.request_redraw();
         }
     }
 }
 
 pub struct SettingsWindow {
-    pub window: Arc<Window>,
-    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    pub(crate) base: PanelBase,
     pub tab: usize,
     pub hover: Option<Hit>,
-    pub cursor: (f32, f32),
     pub listening: Option<Action>,
     pub editing_name: bool,
     pub draft: String,
     pub message: Option<(String, bool)>,
     msg_seen: Option<(String, Instant)>,
-    msg_shown: Option<(String, bool, f32, f32)>,
-    msg_leaving: Vec<(String, bool, f32, f32, Instant)>,
+    msg_shown: Option<Line>,
+    msg_leaving: Vec<(Line, Instant)>,
     msg_out_from: Option<Instant>,
     hint_end: Option<Instant>,
     fade_woken: Option<Instant>,
-    pub mods: ModifiersState,
     choose_enabled: bool,
-    acrylic: bool,
-    pal: Pal,
-    semibold: Option<Arc<Text>>,
-    bg: Option<Pixmap>,
-    canvas: Option<Pixmap>,
     layers: Option<(Pixmap, Pixmap)>,
-    pub(crate) frames: FrameClock,
-    pub(crate) opening: Option<Opening>,
-    icon: Option<(u32, Pixmap)>,
     pill: Tween,
-    pages: Pages,
-    knobs: [Tween; 6],
-    knob_state: [bool; 6],
+    pages: [(Tween, Tween); TABS.len()],
+    knobs: [Tween; 8],
     knobs_ready: bool,
-    hover_seen: Option<Hit>,
-    hover_fx: HoverFades,
+    hover_fx: HoverFades<Hit>,
     segs: [Tween; SEG_GROUPS],
     quality: Knob,
     quality_on: Tween,
-    quality_usable: bool,
     quality_step: usize,
-    seg_target: [usize; SEG_GROUPS],
     pub drag_quality: bool,
     mq_row: Option<usize>,
     mq_t0: Instant,
-    mq_gap: std::cell::Cell<Option<f32>>,
+    mq_gap: Cell<Option<f32>>,
     mq_next: Option<Instant>,
     seg_w: [f32; SEG_GROUPS],
-    mq_cur: std::cell::Cell<Option<(usize, f32, f32)>>,
+    mq_cur: Cell<Option<(usize, f32, f32)>>,
     mq_ret: Option<(usize, usize, f32, f32, Instant)>,
     desc_fx: DescFx<usize>,
     desc_tab: Option<usize>,
     desc_scale: f32,
     desc_view: Option<View>,
-    still: Option<Still>,
-    shown: Option<Vec<Live>>,
-    repaint: std::cell::Cell<bool>,
 }
 
-pub(crate) fn enable_acrylic(window: &Window, dark: bool) -> bool {
-    use windows::Win32::{
-        Graphics::Dwm::{DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute},
-        UI::Controls::MARGINS,
-    };
-    let Some(hwnd) = crate::hwnd_of(window) else {
-        return false;
-    };
-    set_dark_mode(window, dark);
-    unsafe {
-        let kind = DWMSBT_TRANSIENTWINDOW;
-        let ok = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as *const std::ffi::c_void, size_of_val(&kind) as u32).is_ok();
-        let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        ok && DwmExtendFrameIntoClientArea(hwnd, &m).is_ok()
+impl std::ops::Deref for SettingsWindow {
+    type Target = PanelBase;
+    fn deref(&self) -> &PanelBase {
+        &self.base
     }
+}
+
+impl std::ops::DerefMut for SettingsWindow {
+    fn deref_mut(&mut self) -> &mut PanelBase {
+        &mut self.base
+    }
+}
+
+pub(crate) fn set_dwm_attr<T>(window: &Window, attr: DWMWINDOWATTRIBUTE, value: &T) -> bool {
+    let Some(hwnd) = crate::hwnd_of(window) else { return false };
+    unsafe { DwmSetWindowAttribute(hwnd, attr, value as *const T as *const c_void, size_of::<T>() as u32) }.is_ok()
 }
 
 pub(crate) fn cloak(window: &Window, on: bool) {
-    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
-    if let Some(hwnd) = crate::hwnd_of(window) {
-        let v = windows::core::BOOL::from(on);
-        unsafe {
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &v as *const _ as *const std::ffi::c_void, 4);
-        }
-    }
+    set_dwm_attr(window, DWMWA_CLOAK, &BOOL::from(on));
 }
 
-const NO_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
-const STAND_IN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+const NO_WAIT: Duration = Duration::from_millis(1);
+const STAND_IN_FRAME: Duration = Duration::from_millis(8);
 
 pub(crate) fn wait_frame(last: &mut Option<Instant>) {
-    pace_frame(|| unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok(), last);
-}
-
-fn pace_frame(flush: impl FnOnce() -> bool, last: &mut Option<Instant>) {
-    let ok = flush();
-    if !flush_waited(ok, last.map(|t| t.elapsed())) {
+    let ok = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok();
+    if !(ok && last.map(|t| t.elapsed()).is_none_or(|d| d >= NO_WAIT)) {
         std::thread::sleep(STAND_IN_FRAME);
     }
     *last = Some(Instant::now());
 }
 
-fn flush_waited(ok: bool, since: Option<std::time::Duration>) -> bool {
-    ok && since.is_none_or(|d| d >= NO_WAIT)
-}
-
-const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(8);
+const MIN_FRAME: Duration = Duration::from_millis(8);
 
 #[derive(Default)]
 pub(crate) struct FrameClock {
@@ -947,20 +968,14 @@ pub(crate) struct FrameClock {
     due: Option<Instant>,
 }
 
-pub(crate) enum Wake {
-    Idle,
-    At(Instant),
-    Now,
-}
-
 impl FrameClock {
     pub(crate) fn allow(&mut self) -> bool {
-        self.admit(Instant::now(), in_modal_loop)
-    }
-
-    pub(crate) fn admit(&mut self, now: Instant, modal: impl FnOnce() -> bool) -> bool {
+        let now = Instant::now();
+        let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let modal = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) }.is_ok()
+            && info.flags.0 & (GUI_INMOVESIZE.0 | GUI_INMENUMODE.0 | GUI_SYSTEMMENUMODE.0 | GUI_POPUPMENUMODE.0) != 0;
         match self.began {
-            Some(began) if now < began + MIN_FRAME && !modal() => {
+            Some(began) if now < began + MIN_FRAME && !modal => {
                 self.due = Some(began + MIN_FRAME);
                 false
             }
@@ -971,57 +986,23 @@ impl FrameClock {
             }
         }
     }
-
-    pub(crate) fn take_due(&mut self) -> bool {
-        self.due.take().is_some()
-    }
-
-    pub(crate) fn wake(&mut self, now: Instant) -> Wake {
-        match self.due {
-            None => Wake::Idle,
-            Some(at) if at > now => Wake::At(at),
-            Some(_) => {
-                self.due = None;
-                Wake::Now
-            }
-        }
-    }
-}
-
-fn window_exposed(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    unsafe { windows::Win32::Graphics::Gdi::GetUpdateRect(hwnd, None, false) }.as_bool()
-}
-
-fn in_modal_loop() -> bool {
-    use windows::Win32::{
-        System::Threading::GetCurrentThreadId,
-        UI::WindowsAndMessaging::{GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO, GetGUIThreadInfo},
-    };
-    let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-    if unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) }.is_err() {
-        return false;
-    }
-    info.flags.0 & (GUI_INMOVESIZE.0 | GUI_INMENUMODE.0 | GUI_SYSTEMMENUMODE.0 | GUI_POPUPMENUMODE.0) != 0
-}
-
-pub(crate) fn frame_wake(clock: &mut FrameClock, window: &Window) -> Option<Instant> {
-    match clock.wake(Instant::now()) {
-        Wake::Idle => None,
-        Wake::At(at) => Some(at),
-        Wake::Now => {
-            window.request_redraw();
-            None
-        }
-    }
 }
 
 const GLASS_IN: f32 = 0.35;
 
-pub(crate) fn opening_frame(base: &Pixmap, t: f32, s: f32) -> Option<Pixmap> {
-    if t >= 1.0 {
-        return None;
+fn set_ex_layered(hwnd: HWND, enable: bool) -> bool {
+    let flag = WS_EX_LAYERED.0 as isize;
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if enable { ex | flag } else { ex & !flag });
     }
-    crate::menu::unfold(base, t, (0.0, 0.0), s)
+    ex & flag != 0
+}
+
+fn set_layered_alpha(hwnd: HWND, alpha: u8) {
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
 }
 
 pub(crate) struct Opening {
@@ -1032,10 +1013,6 @@ pub(crate) struct Opening {
 
 impl Opening {
     pub(crate) fn begin(window: Arc<Window>, mut paint: impl FnMut(f32)) -> Option<Self> {
-        use windows::Win32::{
-            Foundation::COLORREF,
-            UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED},
-        };
         refresh_motion();
         let Some(hwnd) = animations_on().then(|| crate::hwnd_of(&window)).flatten() else {
             paint(1.0);
@@ -1043,29 +1020,19 @@ impl Opening {
             window.request_redraw();
             return None;
         };
-        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
-        }
+        let was_layered = set_ex_layered(hwnd, true);
+        set_layered_alpha(hwnd, 0);
         paint(0.0);
         cloak(&window, false);
         window.request_redraw();
-        Some(Self { window, began: Instant::now(), was_layered: ex & WS_EX_LAYERED.0 as isize != 0 })
+        Some(Self { window, began: Instant::now(), was_layered })
     }
 
     pub(crate) fn step(&self, mut paint: impl FnMut(f32)) -> bool {
-        use windows::Win32::{
-            Foundation::COLORREF,
-            UI::WindowsAndMessaging::{LWA_ALPHA, SetLayeredWindowAttributes},
-        };
         let k = if animations_on() { (self.began.elapsed().as_secs_f32() * 1000.0 / crate::menu::ANIM_MS).min(1.0) } else { 1.0 };
         paint(k);
         if let Some(hwnd) = crate::hwnd_of(&self.window) {
-            let glass = bezier(crate::menu::EASE_FADE, (k / GLASS_IN).min(1.0));
-            unsafe {
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), (glass * 255.0).round() as u8, LWA_ALPHA);
-            }
+            set_layered_alpha(hwnd, (bezier(crate::menu::EASE_FADE, (k / GLASS_IN).min(1.0)) * 255.0).round() as u8);
         }
         if k < 1.0 {
             self.window.request_redraw();
@@ -1076,17 +1043,10 @@ impl Opening {
 
 impl Drop for Opening {
     fn drop(&mut self) {
-        use windows::Win32::{
-            Foundation::COLORREF,
-            UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED},
-        };
         if let Some(hwnd) = crate::hwnd_of(&self.window) {
-            unsafe {
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                if !self.was_layered {
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
-                }
+            set_layered_alpha(hwnd, 255);
+            if !self.was_layered {
+                set_ex_layered(hwnd, false);
             }
         }
         self.window.request_redraw();
@@ -1099,125 +1059,87 @@ const CLOSE_RISE_PX: f32 = 10.0;
 
 const EASE_CLOSE: Ease = Ease::Bezier(0.25, 0.15, 0.75, 0.85);
 
-fn closing_ease(k: f32) -> f32 {
-    bezier(EASE_CLOSE, k.clamp(0.0, 1.0))
+pub(crate) fn prepare_pin_window(window: &Window) {
+    set_dwm_attr(window, DWMWA_TRANSITIONS_FORCEDISABLED, &1i32);
+    set_dwm_attr(window, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
 }
 
-pub(crate) fn closing_frame(base: &Pixmap, backdrop: Option<&Pixmap>, t: f32, s: f32) -> Option<Pixmap> {
-    if t <= 0.0 {
-        return None;
-    }
-    let (w, h) = (base.width() as usize, base.height() as usize);
-    let rise = ((CLOSE_RISE_PX * s * closing_ease(t)).round() as usize).min(h);
-    let mut out = Pixmap::new(base.width(), base.height())?;
-    let row = w * 4;
-    out.data_mut()[..(h - rise) * row].copy_from_slice(&base.data()[rise * row..]);
-    if let Some(back) = backdrop.filter(|b| b.width() == base.width() && b.height() == base.height()) {
-        out.data_mut()[(h - rise) * row..].copy_from_slice(&back.data()[(h - rise) * row..]);
-    }
-    Some(out)
-}
-
-pub(crate) fn closing_alpha(k: f32) -> u8 {
-    ((1.0 - closing_ease(k)) * 255.0).round() as u8
-}
-
-pub(crate) fn dismiss(window: &Window, mut paint: impl FnMut(f32)) {
-    use windows::Win32::{
-        Foundation::COLORREF,
-        UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED},
-    };
-    refresh_motion();
-    let Some(hwnd) = crate::hwnd_of(window) else {
-        return;
-    };
-    unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-        let mut frame = None;
-        let t0 = Instant::now();
-        loop {
-            let k = if animations_on() { (t0.elapsed().as_secs_f32() * 1000.0 / WINDOW_CLOSE_MS).min(1.0) } else { 1.0 };
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), closing_alpha(k), LWA_ALPHA);
-            if k >= 1.0 {
-                break;
-            }
-            paint(k);
-            wait_frame(&mut frame);
-        }
-    }
-    cloak(window, true);
-}
-
-pub(crate) fn set_dark_mode(window: &Window, dark: bool) {
-    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
-    if let Some(hwnd) = crate::hwnd_of(window) {
-        let d = windows::core::BOOL::from(dark);
-        unsafe {
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d as *const _ as *const std::ffi::c_void, 4);
-        }
-    }
-}
-
-pub(crate) fn strip_caption_buttons(window: &Window) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
-    };
-    if let Some(hwnd) = crate::hwnd_of(window) {
-        unsafe {
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            let new = style & !(WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0);
-            if new != style {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, new as isize);
-                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            }
-        }
-    }
-}
-
-pub(crate) fn center_on_cursor_monitor(el: &ActiveEventLoop, window: &Window) {
-    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
-    let mut cursor = POINT::default();
-    let have_cursor = unsafe { GetCursorPos(&mut cursor) }.is_ok();
-    let under_cursor = el.available_monitors().find(|m| {
-        let (p, s) = (m.position(), m.size());
-        have_cursor && cursor.x >= p.x && cursor.x < p.x + s.width as i32 && cursor.y >= p.y && cursor.y < p.y + s.height as i32
-    });
-    let Some(mon) = under_cursor.or_else(|| el.primary_monitor()) else {
-        return;
-    };
-    let (p, s, w) = (mon.position(), mon.size(), window.outer_size());
-    window.set_outer_position(winit::dpi::PhysicalPosition::new(p.x + (s.width as i32 - w.width as i32) / 2, p.y + (s.height as i32 - w.height as i32) / 2));
-}
-
-pub(crate) fn round_corners(window: &Window) {
-    corner_preference(window, false);
-}
-
-pub(crate) fn square_corners(window: &Window) {
-    corner_preference(window, true);
-}
-
-fn corner_preference(window: &Window, square: bool) {
-    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DwmSetWindowAttribute};
-    if let Some(hwnd) = crate::hwnd_of(window) {
-        let pref = if square { DWMWCP_DONOTROUND } else { DWMWCP_ROUND };
-        unsafe {
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const std::ffi::c_void, size_of_val(&pref) as u32);
-        }
-    }
-}
-
-pub(crate) fn paint(c: [u8; 3], a: u8) -> Paint<'static> {
-    let mut p = Paint::default();
-    p.set_color_rgba8(c[0], c[1], c[2], a);
-    p.anti_alias = true;
-    p
-}
+pub(crate) use crate::icon::paint;
 
 pub(crate) fn paint4(c: [u8; 4]) -> Paint<'static> {
     paint([c[0], c[1], c[2]], c[3])
+}
+
+pub(crate) fn round_stroke(width: f32) -> Stroke {
+    Stroke { width, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Default::default() }
+}
+
+pub(crate) fn ensure_pixmap(slot: &mut Option<Pixmap>, w: u32, h: u32) -> bool {
+    if slot.as_ref().is_some_and(|p| p.width() == w && p.height() == h) {
+        return false;
+    }
+    *slot = Pixmap::new(w, h);
+    true
+}
+
+pub(crate) fn cap_stroke(width: f32) -> Stroke {
+    Stroke { width, line_cap: tiny_skia::LineCap::Round, ..Default::default() }
+}
+
+pub(crate) trait PixExt {
+    fn fill_p(&mut self, path: &tiny_skia::Path, p: &Paint<'_>);
+    fn fill_opt(&mut self, path: Option<tiny_skia::Path>, p: &Paint<'_>);
+    fn fill_box(&mut self, r: [f32; 4], p: &Paint<'_>);
+    fn fill_circle(&mut self, cx: f32, cy: f32, rad: f32, p: &Paint<'_>);
+    fn stroke_p(&mut self, path: &tiny_skia::Path, p: &Paint<'_>, w: f32);
+    fn stroke_opt(&mut self, path: Option<tiny_skia::Path>, p: &Paint<'_>, st: &Stroke);
+    fn stroke_w(&mut self, path: Option<tiny_skia::Path>, p: &Paint<'_>, w: f32);
+    fn stroke_rr(&mut self, r: [f32; 4], rad: f32, p: &Paint<'_>, w: f32);
+    fn draw_layer(&mut self, x: i32, y: i32, src: &Pixmap, opacity: f32);
+}
+
+impl PixExt for Pixmap {
+    fn fill_p(&mut self, path: &tiny_skia::Path, p: &Paint<'_>) {
+        self.fill_path(path, p, FillRule::Winding, Transform::identity(), None);
+    }
+
+    fn fill_opt(&mut self, path: Option<tiny_skia::Path>, p: &Paint<'_>) {
+        if let Some(path) = path {
+            self.fill_p(&path, p);
+        }
+    }
+
+    fn fill_box(&mut self, [x, y, w, h]: [f32; 4], p: &Paint<'_>) {
+        if let Some(r) = Rect::from_xywh(x, y, w, h) {
+            self.fill_rect(r, p, Transform::identity(), None);
+        }
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, rad: f32, p: &Paint<'_>) {
+        self.fill_opt(PathBuilder::from_circle(cx, cy, rad), p);
+    }
+
+    fn stroke_p(&mut self, path: &tiny_skia::Path, p: &Paint<'_>, w: f32) {
+        self.stroke_path(path, p, &Stroke { width: w, ..Default::default() }, Transform::identity(), None);
+    }
+
+    fn stroke_opt(&mut self, path: Option<tiny_skia::Path>, p: &Paint<'_>, st: &Stroke) {
+        if let Some(path) = path {
+            self.stroke_path(&path, p, st, Transform::identity(), None);
+        }
+    }
+
+    fn stroke_w(&mut self, path: Option<tiny_skia::Path>, p: &Paint<'_>, w: f32) {
+        self.stroke_opt(path, p, &Stroke { width: w, ..Default::default() });
+    }
+
+    fn stroke_rr(&mut self, [x, y, w, h]: [f32; 4], rad: f32, p: &Paint<'_>, width: f32) {
+        self.stroke_w(rrect(x, y, w, h, rad), p, width);
+    }
+
+    fn draw_layer(&mut self, x: i32, y: i32, src: &Pixmap, opacity: f32) {
+        self.draw_pixmap(x, y, src.as_ref(), &PixmapPaint { opacity, ..Default::default() }, Transform::identity(), None);
+    }
 }
 
 pub(crate) fn gradient_paint(from: Point, to: Point, stops: &[(f32, [u8; 4])]) -> Paint<'static> {
@@ -1238,45 +1160,104 @@ pub(crate) fn accent_paint_a(r: [f32; 4], alpha: u8) -> Paint<'static> {
     gradient_paint(Point::from_xy(r[0], r[1]), Point::from_xy(r[0] + r[2], r[1] + r[3]), &[(0.0, [a[0], a[1], a[2], alpha]), (1.0, [b[0], b[1], b[2], alpha])])
 }
 
+pub(crate) fn draw_switch_track(pix: &mut Pixmap, r: [f32; 4], position: f32, hover: f32, off_alpha: u8, s: f32, pal: &Pal) {
+    if let Some(p) = rrect4(r, r[3] / 2.0) {
+        pix.fill_p(&p, &paint(pal.switch_off, off_alpha));
+        if position > 0.0 {
+            pix.fill_p(&p, &accent_paint_a(r, (position.min(1.0) * 255.0) as u8));
+        }
+        if hover > 0.0 {
+            pix.stroke_p(&p, &accent_paint_a(r, (150.0 * hover) as u8), 1.5 * s);
+        }
+    }
+}
+
+pub(crate) fn draw_switch_knob(pix: &mut Pixmap, r: [f32; 4], position: f32, press: f32, inert: bool, s: f32) {
+    let radius = r[3] / 2.0 - 2.5 * s;
+    let (left, right) = (r[0] + r[3] / 2.0, r[0] + r[2] - r[3] / 2.0);
+    let (rx, ry) = (radius * (1.0 + 0.34 * press), radius * (1.0 - 0.05 * press));
+    let x = left + (right - left) * position + (rx - radius) * (1.0 - 2.0 * position.clamp(0.0, 1.0));
+    let y = r[1] + r[3] / 2.0;
+    for (y, rgb, alpha) in [
+        (y + 0.8 * s, [0, 6, 20], if inert { 0 } else { 55 }),
+        (y, [255; 3], if inert { 150 } else { 255 }),
+    ] {
+        pix.fill_opt(Rect::from_xywh(x - rx, y - ry, 2.0 * rx, 2.0 * ry).and_then(PathBuilder::from_oval), &paint(rgb, alpha));
+    }
+}
+
+pub(crate) fn stroke_cross(pix: &mut Pixmap, [x, y]: [f32; 2], r: f32, color: [u8; 3], stroke: &Stroke) {
+    let mut path = PathBuilder::with_capacity(4, 4);
+    path.move_to(x - r, y - r);
+    path.line_to(x + r, y + r);
+    path.move_to(x + r, y - r);
+    path.line_to(x - r, y + r);
+    pix.stroke_opt(path.finish(), &paint(color, 255), stroke);
+}
+
+pub(crate) fn fill_round_rect(pix: &mut Pixmap, r: [f32; 4], radius: f32, fill: &Paint<'_>) {
+    pix.fill_opt(rrect4(r, radius), fill);
+}
+
+pub(crate) fn fill_accent_pill(pix: &mut Pixmap, r: [f32; 4], alpha: u8) {
+    fill_round_rect(pix, r, r[3] / 2.0, &accent_paint_a(r, alpha));
+}
+
+pub(crate) fn fill_hover_pill(pix: &mut Pixmap, r: [f32; 4], alpha: u8, pal: &Pal) {
+    let [red, green, blue, _] = pal.lift;
+    fill_round_rect(pix, r, r[3] / 2.0, &paint([red, green, blue], alpha));
+}
+
+pub(crate) fn draw_panel_field(pix: &mut Pixmap, r: [f32; 4], editing: bool, hover: f32, s: f32, pal: &Pal) {
+    if let Some(p) = rrect4(r, 8.0 * s) {
+        pix.fill_p(&p, &paint4(if editing { pal.field_edit } else { pal.field }));
+        let (border, width) = if editing {
+            (accent_paint(r), 1.5 * s)
+        } else {
+            let border = if pal.dark { paint([255, 255, 255], (36.0 + 34.0 * hover) as u8) } else { paint([20, 32, 64], (60.0 + 50.0 * hover) as u8) };
+            (border, 1.0_f32.max(s * 0.75))
+        };
+        pix.stroke_p(&p, &border, width);
+    }
+}
+
+pub(crate) fn draw_caret(pix: &mut Pixmap, x: f32, ty: f32, lh: f32, s: f32, color: [u8; 3]) {
+    pix.fill_box([x, ty + 1.0 * s, 1.5 * s, lh - 2.0 * s], &paint(color, 255));
+}
+
+pub(crate) fn rect_contains(r: [f32; 4], x: f32, y: f32) -> bool {
+    x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]
+}
+
 pub(crate) fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
     std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t).round() as u8)
 }
 
-pub(crate) fn fit_text(t: &Text, s: &str, px: f32, max_w: f32) -> String {
+fn fit_text_edge(t: &Text, s: &str, px: f32, max_w: f32, keep_tail: bool) -> String {
     if t.measure(s, px) <= max_w {
         return s.to_string();
     }
     let gs: Vec<&str> = s.graphemes(true).collect();
     let mut width = t.advance("…", px);
-    let mut end = 0;
-    while end < gs.len() {
-        let g = t.advance(gs[end], px);
+    let (mut start, mut end) = (gs.len(), 0);
+    while if keep_tail { start > 0 } else { end < gs.len() } {
+        let g = t.advance(gs[if keep_tail { start - 1 } else { end }], px);
         if width + g > max_w {
             break;
         }
         width += g;
-        end += 1;
+        if keep_tail { start -= 1 } else { end += 1 }
     }
-    format!("{}…", gs[..end].concat())
+    if keep_tail { format!("…{}", gs[start..].concat()) } else { format!("{}…", gs[..end].concat()) }
+}
+
+pub(crate) fn fit_text(t: &Text, s: &str, px: f32, max_w: f32) -> String {
+    fit_text_edge(t, s, px, max_w, false)
 }
 
 pub(crate) fn fit_text_left(t: &Text, s: &str, px: f32, max_w: f32) -> String {
-    if t.measure(s, px) <= max_w {
-        return s.to_string();
-    }
-    let gs: Vec<&str> = s.graphemes(true).collect();
-    let mut width = t.advance("…", px);
-    let mut start = gs.len();
-    while start > 0 {
-        let g = t.advance(gs[start - 1], px);
-        if width + g > max_w {
-            break;
-        }
-        width += g;
-        start -= 1;
-    }
-    format!("…{}", gs[start..].concat())
+    fit_text_edge(t, s, px, max_w, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1293,23 +1274,13 @@ fn draw_line(t: &Text, pix: &mut Pixmap, s: &str, x: f32, y: f32, px: f32, room:
 
 pub(crate) fn render_background(w: u32, h: u32, acrylic: bool, pal: &Pal) -> Option<Pixmap> {
     let mut pix = Pixmap::new(w, h)?;
-    let (wf, hf) = (w as f32, h as f32);
-    let id = Transform::identity();
+    let (wf, hf, id) = (w as f32, h as f32, Transform::identity());
     let full = Rect::from_xywh(0.0, 0.0, wf, hf)?;
     let blob = |pix: &mut Pixmap, cx: f32, cy: f32, r: f32, c: [u8; 3], a: u8| {
-        let center = Point::from_xy(cx * wf, cy * hf);
-        let mut p = Paint { anti_alias: true, ..Default::default() };
-        if let Some(sh) = RadialGradient::new(
-            center,
-            0.0,
-            center,
-            r * wf,
-            vec![GradientStop::new(0.0, Color::from_rgba8(c[0], c[1], c[2], a)), GradientStop::new(1.0, Color::from_rgba8(c[0], c[1], c[2], 0))],
-            SpreadMode::Pad,
-            id,
-        ) {
-            p.shader = sh;
-            pix.fill_rect(full, &p, id, None);
+        let ctr = Point::from_xy(cx * wf, cy * hf);
+        let st = |p, a| GradientStop::new(p, Color::from_rgba8(c[0], c[1], c[2], a));
+        if let Some(sh) = RadialGradient::new(ctr, 0.0, ctr, r * wf, vec![st(0.0, a), st(1.0, 0)], SpreadMode::Pad, id) {
+            pix.fill_rect(full, &Paint { shader: sh, anti_alias: true, ..Default::default() }, id, None);
         }
     };
     if acrylic {
@@ -1319,9 +1290,10 @@ pub(crate) fn render_background(w: u32, h: u32, acrylic: bool, pal: &Pal) -> Opt
         blob(&mut pix, 1.00, 0.50, 0.80, [47, 91, 224], (38.0 * k) as u8);
         return Some(pix);
     }
-    let stops: [(f32, [u8; 4]); 3] =
-        if pal.dark { [(0.0, [17, 26, 42, 255]), (0.5, [11, 15, 25, 255]), (1.0, [21, 16, 48, 255])] } else { [(0.0, [245, 249, 254, 255]), (0.5, [230, 238, 249, 255]), (1.0, [237, 233, 251, 255])] };
-    pix.fill_rect(full, &gradient_paint(Point::from_xy(0.0, 0.0), Point::from_xy(wf, hf), &stops), id, None);
+    let dk = [(0.0, [17, 26, 42, 255]), (0.5, [11, 15, 25, 255]), (1.0, [21, 16, 48, 255])];
+    let lt = [(0.0, [245, 249, 254, 255]), (0.5, [230, 238, 249, 255]), (1.0, [237, 233, 251, 255])];
+    let g = gradient_paint(Point::from_xy(0.0, 0.0), Point::from_xy(wf, hf), if pal.dark { &dk } else { &lt });
+    pix.fill_rect(full, &g, id, None);
     let k = if pal.dark { 1.0 } else { 0.7 };
     blob(&mut pix, 0.10, 0.04, 0.70, [25, 184, 166], (80.0 * k) as u8);
     blob(&mut pix, 1.00, 0.50, 0.80, [47, 91, 224], (92.0 * k) as u8);
@@ -1329,36 +1301,31 @@ pub(crate) fn render_background(w: u32, h: u32, acrylic: bool, pal: &Pal) -> Opt
     Some(pix)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn glass_card(pix: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, s: f32, pal: &Pal) {
-    let id = Transform::identity();
+pub(crate) fn glass_card(pix: &mut Pixmap, [x, y, w, h]: [f32; 4], r: f32, s: f32, pal: &Pal) {
     let Some(body) = crate::toolbar::frame(x, y, w, h, r) else {
         return;
     };
-    pix.fill_path(&body, &paint4(pal.card), FillRule::Winding, id, None);
-    let sheen = gradient_paint(Point::from_xy(0.0, y), Point::from_xy(0.0, y + h * 0.45), &[(0.0, [255, 255, 255, if pal.dark { 26 } else { 70 }]), (1.0, [255, 255, 255, 0])]);
-    pix.fill_path(&body, &sheen, FillRule::Winding, id, None);
+    pix.fill_p(&body, &paint4(pal.card));
+    let a0 = if pal.dark { 26 } else { 70 };
+    let sheen = gradient_paint(Point::from_xy(0.0, y), Point::from_xy(0.0, y + h * 0.45), &[(0.0, [255, 255, 255, a0]), (1.0, [255, 255, 255, 0])]);
+    pix.fill_p(&body, &sheen);
     let edge = gradient_paint(Point::from_xy(0.0, y), Point::from_xy(0.0, y + h), &[(0.0, pal.edge[0]), (0.5, pal.edge[1]), (1.0, pal.edge[2])]);
-    pix.stroke_path(&body, &edge, &Stroke { width: 1.0_f32.max(s * 0.75), ..Default::default() }, id, None);
+    pix.stroke_p(&body, &edge, 1.0_f32.max(s * 0.75));
     if !pal.dark {
-        pix.stroke_path(&body, &paint([20, 32, 64], 22), &Stroke { width: 1.0, ..Default::default() }, id, None);
+        pix.stroke_p(&body, &paint([20, 32, 64], 22), 1.0);
     }
 }
 
 pub(crate) fn glass_chip(pix: &mut Pixmap, r: [f32; 4], hover: f32, edge: bool, s: f32, pal: &Pal) {
-    let id = Transform::identity();
-    let Some(p) = rrect(r[0], r[1], r[2], r[3], r[3] / 2.0) else {
+    let Some(p) = rrect4(r, r[3] / 2.0) else {
         return;
     };
     let lift = if pal.dark { (20.0 * hover) as u8 } else { 0 };
-    let fill = gradient_paint(
-        Point::from_xy(0.0, r[1]),
-        Point::from_xy(0.0, r[1] + r[3]),
-        &[(0.0, [pal.chip[0][0], pal.chip[0][1], pal.chip[0][2], pal.chip[0][3].saturating_add(lift)]), (1.0, [pal.chip[1][0], pal.chip[1][1], pal.chip[1][2], pal.chip[1][3].saturating_add(lift)])],
-    );
-    pix.fill_path(&p, &fill, FillRule::Winding, id, None);
+    let add = |c: [u8; 4]| [c[0], c[1], c[2], c[3].saturating_add(lift)];
+    let fill = gradient_paint(Point::from_xy(0.0, r[1]), Point::from_xy(0.0, r[1] + r[3]), &[(0.0, add(pal.chip[0])), (1.0, add(pal.chip[1]))]);
+    pix.fill_p(&p, &fill);
     if hover > 0.0 && !pal.dark {
-        pix.fill_path(&p, &paint([255, 255, 255], (pal.lift[3] as f32 * 0.7 * hover) as u8), FillRule::Winding, id, None);
+        pix.fill_p(&p, &paint([255, 255, 255], (pal.lift[3] as f32 * 0.7 * hover) as u8));
     }
     let (border, width) = if edge {
         (accent_paint(r), 1.5 * s)
@@ -1367,55 +1334,146 @@ pub(crate) fn glass_chip(pix: &mut Pixmap, r: [f32; 4], hover: f32, edge: bool, 
     } else {
         (paint([20, 32, 64], 40), 1.0_f32.max(s * 0.75))
     };
-    pix.stroke_path(&p, &border, &Stroke { width, ..Default::default() }, id, None);
+    pix.stroke_p(&p, &border, width);
 }
 
-pub struct Rects {
-    items: [(Hit, [f32; 4]); 40],
-    len: usize,
-}
-
-impl Rects {
-    fn push(&mut self, h: Hit, r: [f32; 4]) {
-        if let Some(slot) = self.items.get_mut(self.len) {
-            *slot = (h, r);
-            self.len += 1;
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_seg<L: AsRef<str>>(
+    pix: &mut Pixmap, r: [f32; 4], labels: &[L], v: f32, press: f32, inert: bool, mut seg_hv: impl FnMut(usize) -> f32,
+    text: Option<&Text>, px: f32, pal: &Pal, s: f32,
+) {
+    if let Some(p) = rrect4(r, r[3] / 2.0) {
+        pix.fill_p(&p, &paint4(pal.field));
+        let border = if pal.dark { paint([255, 255, 255], 30) } else { paint([20, 32, 64], 34) };
+        pix.stroke_p(&p, &border, 1.0_f32.max(s * 0.75));
+    }
+    let n = labels.len().max(1);
+    let seg_w = r[2] / n as f32;
+    let hl = pressed_rect([r[0] + v * seg_w + 2.0 * s, r[1] + 2.0 * s, seg_w - 4.0 * s, r[3] - 4.0 * s], press);
+    fill_accent_pill(pix, hl, if inert { 70 } else { 255 });
+    for (i, label) in labels.iter().enumerate() {
+        let seg = [r[0] + i as f32 * seg_w + 2.0 * s, r[1] + 2.0 * s, seg_w - 4.0 * s, r[3] - 4.0 * s];
+        let near = (1.0 - (v - i as f32).abs()).clamp(0.0, 1.0);
+        let hv = if inert { 0.0 } else { seg_hv(i) };
+        let amount = hv * (1.0 - near);
+        if amount > 0.0 {
+            fill_hover_pill(pix, seg, (pal.lift[3] as f32 * amount) as u8, pal);
+        }
+        if hv > 0.0 && press > 0.0 && near < 0.5 {
+            press_wash(pix, seg, seg[3] / 2.0, press, pal.dark);
+        }
+        let idle = if inert { mix(pal.dim, pal.switch_off, 0.35) } else { mix(pal.dim, pal.text, amount) };
+        let color = mix(idle, [255, 255, 255], if inert { near * 0.6 } else { near });
+        if let Some(t) = text {
+            t.draw_centered(pix, label.as_ref(), seg[0] + seg[2] / 2.0, seg[1] + seg[3] / 2.0, px, color);
         }
     }
+}
 
-    pub fn iter(&self) -> impl Iterator<Item = &(Hit, [f32; 4])> {
-        self.items[..self.len].iter()
+fn build_rects(tab: usize, s: f32, widths: &[f32; SEG_GROUPS], choose_on: bool) -> Vec<(Hit, [f32; 4])> {
+    let right = CARD_X + CARD_W - CARD_PAD;
+    let r = |x, y, w, h| [x * s, y * s, w * s, h * s];
+    let tog = |y| r(right - 34.0, y + 13.0, 34.0, 20.0);
+    let btn = |off, w, y| r(right - off, y + 11.0, w, 24.0);
+    let mut out = Vec::with_capacity(28);
+    out.push((Hit::Close, r(W - 40.0, 6.0, 28.0, 28.0)));
+    for i in 0..TABS.len() {
+        out.push((Hit::Tab(i), r(CARD_X + i as f32 * TAB_STEP, TABS_Y, TAB_W, TAB_H)));
+    }
+    for (row, hit) in row_hits(tab).enumerate() {
+        let y = SettingsWindow::row_top(row);
+        match hit {
+            Hit::Seg(g, _) => {
+                let (n, sw) = (SEG_SPEC[g as usize].0.len(), widths[g as usize]);
+                for i in 0..n {
+                    out.push((Hit::Seg(g, i), r(right - (n - i) as f32 * sw, y + 11.0, sw, 24.0)));
+                }
+            }
+            Hit::Autostart | Hit::Nested | Hit::Lossless | Hit::RecDither | Hit::PrivDesktop | Hit::PrivTaskbar => out.push((hit, tog(y))),
+            Hit::PrivApps => out.push((hit, btn(68.0, 68.0, y))),
+            Hit::AutoSave => {
+                out.push((hit, tog(y)));
+                if choose_on {
+                    out.extend([(Hit::ChooseFolder, btn(112.0, 68.0, y)), (Hit::SaveDirReset, btn(182.0, 62.0, y))]);
+                }
+            }
+            Hit::RememberColors => out.extend([(hit, tog(y)), (Hit::ToolsReset, btn(98.0, 54.0, y))]),
+            Hit::ConfigDir => out.extend([(hit, btn(68.0, 68.0, y)), (Hit::ConfigReset, btn(130.0, 54.0, y))]),
+            Hit::FileName => out.push((hit, r(right - 196.0, y + 10.0, 196.0, 26.0))),
+            Hit::Quality => out.push((hit, btn(QUALITY_W, QUALITY_W, y))),
+            Hit::Hotkey(_) => out.push((hit, r(right - 190.0, y + 5.0, 190.0, 36.0))),
+            Hit::RestoreDefaults => out.push((hit, btn(68.0, 68.0, y))),
+            _ => unreachable!(),
+        }
+    }
+    out
+}
+
+fn row_text(hit: Hit, v: &View) -> (&'static str, &str) {
+    let r = &v.rec;
+    let tf = |b, t, f| if b { t } else { f };
+    let sh = match v.shell_menu {
+        SHELL_OFF => "Not in the right-click menu",
+        SHELL_MODERN => "New menu, and Show more options",
+        _ => "Only under Show more options",
+    };
+    let rf = match (r.mp4, r.webp) {
+        (true, _) => "A video (H.264): smooth and small, plays everywhere",
+        (_, true) => "Full colour, smaller and sharper",
+        _ => "Plays everywhere",
+    };
+    let rq = ["Lightest on the CPU", "Best for most screens", "Sharpest, needs a fast PC"];
+    let rp = ["Not recorded", "Recorded", "Recorded, clicks lit"];
+    let dn = "Smoother gradients in GIFs";
+    let df = "Gradients in GIFs may show bands";
+    let n1 = "A second shortcut can snip the capture screen itself";
+    let n0 = "The capture screen itself can't be snipped";
+    let t1 = "Tools keep their last colour and style";
+    let t0 = "Captures start from default tools";
+    match hit {
+        Hit::Autostart => ("Start with Windows", tf(v.autostart, "Launches quietly at sign-in", "Doesn't launch at sign-in")),
+        Hit::Seg(0, _) => ("Appearance", "Dark, light, or follow Windows"),
+        Hit::ConfigDir => ("Settings folder", &v.config_dir),
+        Hit::Nested => ("Nested capture", tf(v.nested, n1, n0)),
+        Hit::Seg(2, _) => ("Explorer menu", sh),
+        Hit::FileName => ("File name", &v.file_preview),
+        Hit::AutoSave => ("Save folder", tf(v.auto_save, &v.save_dir, "Asks you where to save each time")),
+        Hit::Seg(1, _) => ("Image format", &v.output_desc[0]),
+        Hit::Quality => ("Compression", &v.output_desc[1]),
+        Hit::Lossless => ("Lossless", &v.output_desc[2]),
+        Hit::RememberColors => ("Annotation tools", tf(v.remember_colors, t1, t0)),
+        Hit::Seg(3, _) => ("Format", rf),
+        Hit::Seg(4, _) => ("Frame rate", "Pictures per second"),
+        Hit::Seg(5, _) => ("Size", "Scale of the result"),
+        Hit::Seg(6, _) => ("Quality", rq[r.quality.min(2) as usize]),
+        Hit::Seg(7, _) => ("Noise filter", tf(!r.mp4, "Ignores tiny changes", "GIF and WebP only")),
+        Hit::RecDither => ("Dithering", if r.mp4 || r.webp { "GIF only" } else { tf(r.dither, dn, df) }),
+        Hit::Seg(8, _) => ("Mouse pointer", rp[r.pointer.min(2) as usize]),
+        Hit::Seg(9, _) => ("Maximum length", "Stops by itself"),
+        Hit::Seg(10, _) => ("Start delay", "Countdown before recording"),
+        Hit::PrivDesktop => ("Hide desktop", tf(v.privacy.desktop, "Wallpaper and icons become a solid colour", "Wallpaper and icons are captured")),
+        Hit::PrivTaskbar => ("Hide taskbar", tf(v.privacy.taskbar, "The taskbar becomes a solid colour", "The taskbar is captured")),
+        Hit::PrivApps => ("Hidden apps", &v.privacy_desc),
+        Hit::Seg(11, _) => ("Fill colour", tf(v.privacy.active(), "Covers hidden areas", "Nothing is hidden yet")),
+        Hit::Hotkey(a) => (a.title(), a.desc()),
+        Hit::RestoreDefaults => RESTORE_ROW,
+        _ => unreachable!(),
     }
 }
 
 impl SettingsWindow {
     pub fn new(el: &ActiveEventLoop, dark: bool, tab: usize) -> Result<Self> {
         let tab = tab.min(TABS.len() - 1);
-        let window = Arc::new(
-            el.create_window(
-                crate::app_window_attributes()
-                    .with_title("Snipping")
-                    .with_inner_size(LogicalSize::new(W as f64, H as f64))
-                    .with_resizable(false)
-                    .with_decorations(false)
-                    .with_undecorated_shadow(true)
-                    .with_maximized(false)
-                    .with_visible(false),
-            )?,
-        );
-        crate::set_window_class_icon(&window);
-        round_corners(&window);
-        let acrylic = enable_acrylic(&window, dark);
-        center_on_cursor_monitor(el, &window);
-        let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let semibold = Text::load_semibold();
+        let base = PanelBase::new(el, W, H, dark)?;
+        let seg_w = std::array::from_fn(|g| {
+            let Some(t) = base.semibold.as_deref() else { return SEG_SPEC[g].1 };
+            let widest = SEG_SPEC[g].0.iter().map(|l| t.advance(l, 11.5)).fold(0.0f32, f32::max);
+            (widest + 20.0).ceil().max(40.0)
+        });
         Ok(Self {
-            window,
-            surface,
+            base,
             tab,
             hover: None,
-            cursor: (0.0, 0.0),
             listening: None,
             editing_name: false,
             draft: String::new(),
@@ -1426,56 +1484,30 @@ impl SettingsWindow {
             msg_out_from: None,
             hint_end: None,
             fade_woken: None,
-            mods: ModifiersState::empty(),
             choose_enabled: false,
-            acrylic,
-            pal: Pal::new(dark),
-            seg_w: measure_segs(semibold.as_deref()),
-            semibold,
-            bg: None,
-            canvas: None,
             layers: None,
-            frames: FrameClock::default(),
-            opening: None,
-            icon: None,
             pill: Tween::at(tab as f32),
-            pages: Pages::new(tab),
-            knobs: [Tween::at(0.0); 6],
-            knob_state: [false; 6],
+            pages: std::array::from_fn(|k| (Tween::at(if k == tab { 1.0 } else { 0.0 }), Tween::at(0.0))),
+            knobs: [Tween::at(0.0); 8],
             knobs_ready: false,
-            hover_seen: None,
-            hover_fx: HoverFades(Vec::new()),
+            hover_fx: HoverFades::new(),
             segs: [Tween::at(0.0); SEG_GROUPS],
             quality: Knob::at(0.0),
             quality_on: Tween::at(0.0),
-            quality_usable: false,
             quality_step: 1,
-            seg_target: [0; SEG_GROUPS],
             drag_quality: false,
             mq_row: None,
             mq_t0: Instant::now(),
-            mq_gap: std::cell::Cell::new(None),
+            mq_gap: Cell::new(None),
             mq_next: None,
-            mq_cur: std::cell::Cell::new(None),
+            seg_w,
+            mq_cur: Cell::new(None),
             mq_ret: None,
             desc_fx: DescFx::new(),
             desc_tab: None,
             desc_scale: 0.0,
             desc_view: None,
-            still: None,
-            shown: None,
-            repaint: std::cell::Cell::new(true),
         })
-    }
-
-    pub fn show(&self) {
-        self.repaint.set(true);
-        self.window.set_visible(true);
-        strip_caption_buttons(&self.window);
-    }
-
-    pub fn id(&self) -> WindowId {
-        self.window.id()
     }
 
     pub fn set_tab(&mut self, i: usize) {
@@ -1485,7 +1517,12 @@ impl SettingsWindow {
         }
         let now = Instant::now();
         self.begin_return();
-        self.pages.switch(self.tab, i, now);
+        self.pages[self.tab].0.retarget(0.0, now, PAGE_FADE_MS, EASE_OUT);
+        if self.pages[i].0.value(now, PAGE_FADE_MS, EASE_OUT) < 0.5 {
+            self.pages[i].1 = Tween::at(PAGE_RISE_PX);
+        }
+        self.pages[i].1.retarget(0.0, now, PAGE_RISE_MS, EASE_PAGE);
+        self.pages[i].0.retarget(1.0, now, PAGE_FADE_MS, EASE_OUT);
         self.pill.retarget(i as f32, now, PILL_MS, EASE_PILL);
         self.tab = i;
         self.mq_row = None;
@@ -1493,93 +1530,26 @@ impl SettingsWindow {
         self.window.request_redraw();
     }
 
-    fn hv(&self, hit: &Hit, now: Instant) -> f32 {
-        self.hover_fx.value(hit, now)
+    fn page_look(&self, k: usize, now: Instant) -> (f32, f32) {
+        let (f, r) = &self.pages[k];
+        (f.value(now, PAGE_FADE_MS, EASE_OUT).clamp(0.0, 1.0), r.value(now, PAGE_RISE_MS, EASE_PAGE))
     }
 
-    fn scale(&self) -> f32 {
-        self.window.scale_factor() as f32
+    fn hv(&self, hit: &Hit, now: Instant) -> f32 {
+        self.hover_fx.value(hit, now)
     }
 
     fn row_top(i: usize) -> f32 {
         CARD_Y + i as f32 * ROW_H
     }
 
-    fn row_count(tab: usize) -> usize {
-        match tab {
-            0 => 6,
-            1 => 7,
-            2 => 10,
-            _ => Action::ALL.len() + 1,
-        }
-    }
-
-    pub fn rects(&self) -> Rects {
-        self.rects_for(self.tab)
-    }
-
-    fn rects_for(&self, tab: usize) -> Rects {
-        let s = self.scale();
-        let right = CARD_X + CARD_W - CARD_PAD;
-        let r = |x: f32, y: f32, w: f32, h: f32| [x * s, y * s, w * s, h * s];
-        let mut out = Rects { items: [(Hit::Close, [0.0; 4]); 40], len: 0 };
-        out.push(Hit::Close, r(W - 40.0, 6.0, 28.0, 28.0));
-        for i in 0..TABS.len() {
-            out.push(Hit::Tab(i), r(CARD_X + i as f32 * TAB_STEP, TABS_Y, 84.0, TAB_H));
-        }
-        match tab {
-            0 => {
-                out.push(Hit::Autostart, r(right - 34.0, Self::row_top(0) + 13.0, 34.0, 20.0));
-                for i in 0..3 {
-                    out.push(Hit::Seg(0, i), r(right - 3.0 * self.seg_w[0] + i as f32 * self.seg_w[0], Self::row_top(1) + 11.0, self.seg_w[0], 24.0));
-                }
-                out.push(Hit::ConfigDir, r(right - 68.0, Self::row_top(2) + 11.0, 68.0, 24.0));
-                out.push(Hit::ConfigReset, r(right - 68.0 - 8.0 - 54.0, Self::row_top(2) + 11.0, 54.0, 24.0));
-                out.push(Hit::Nested, r(right - 34.0, Self::row_top(3) + 13.0, 34.0, 20.0));
-                for i in 0..3 {
-                    out.push(Hit::Seg(11, i), r(right - 3.0 * self.seg_w[11] + i as f32 * self.seg_w[11], Self::row_top(4) + 11.0, self.seg_w[11], 24.0));
-                }
-                out.push(Hit::RestoreDefaults, r(right - 68.0, Self::row_top(5) + 11.0, 68.0, 24.0));
-            }
-            1 => {
-                out.push(Hit::FileName, r(right - 196.0, Self::row_top(0) + 10.0, 196.0, 26.0));
-                out.push(Hit::AutoSave, r(right - 34.0, Self::row_top(1) + 13.0, 34.0, 20.0));
-                for i in 0..seg_count(1) {
-                    out.push(Hit::Seg(1, i), r(right - seg_count(1) as f32 * self.seg_w[1] + i as f32 * self.seg_w[1], Self::row_top(2) + 11.0, self.seg_w[1], 24.0));
-                }
-                out.push(Hit::Quality, r(right - QUALITY_W, Self::row_top(3) + 11.0, QUALITY_W, 24.0));
-                out.push(Hit::Lossless, r(right - 34.0, Self::row_top(4) + 13.0, 34.0, 20.0));
-                out.push(Hit::RememberColors, r(right - 34.0, Self::row_top(5) + 13.0, 34.0, 20.0));
-                out.push(Hit::ToolsReset, r(right - 34.0 - 10.0 - 54.0, Self::row_top(5) + 11.0, 54.0, 24.0));
-                out.push(Hit::RestoreDefaults, r(right - 68.0, Self::row_top(6) + 11.0, 68.0, 24.0));
-                if self.choose_enabled {
-                    out.push(Hit::ChooseFolder, r(right - 34.0 - 10.0 - 68.0, Self::row_top(1) + 11.0, 68.0, 24.0));
-                    out.push(Hit::SaveDirReset, r(right - 34.0 - 10.0 - 68.0 - 8.0 - 62.0, Self::row_top(1) + 11.0, 62.0, 24.0));
-                }
-            }
-            2 => {
-                for (row, g) in [(0usize, 3usize), (1, 4), (2, 5), (3, 6), (4, 7), (6, 8), (7, 9), (8, 10)] {
-                    let sw = self.seg_w[g];
-                    for i in 0..seg_count(g) {
-                        out.push(Hit::Seg(g as u8, i), r(right - seg_count(g) as f32 * sw + i as f32 * sw, Self::row_top(row) + 11.0, sw, 24.0));
-                    }
-                }
-                out.push(Hit::RecDither, r(right - 34.0, Self::row_top(5) + 13.0, 34.0, 20.0));
-                out.push(Hit::RestoreDefaults, r(right - 68.0, Self::row_top(9) + 11.0, 68.0, 24.0));
-            }
-            _ => {
-                for (i, a) in Action::ALL.iter().enumerate() {
-                    out.push(Hit::Hotkey(*a), r(right - 190.0, Self::row_top(i) + 5.0, 190.0, 36.0));
-                }
-                out.push(Hit::RestoreDefaults, r(right - 68.0, Self::row_top(Action::ALL.len()) + 11.0, 68.0, 24.0));
-            }
-        }
-        out
+    fn rects_for(&self, tab: usize) -> Vec<(Hit, [f32; 4])> {
+        build_rects(tab, self.scale(), &self.seg_w, self.choose_enabled)
     }
 
     pub fn quality_pos_from_x(&self, x: f32) -> f32 {
         let s = self.scale();
-        let last = (crate::config::QUALITY_STEPS.len() - 1) as f32;
+        let last = (QUALITY_STEPS.len() - 1) as f32;
         let Some(r) = self.rects_for(1).iter().find(|(h, _)| *h == Hit::Quality).map(|(_, r)| *r) else {
             return 1.0;
         };
@@ -1588,7 +1558,7 @@ impl SettingsWindow {
     }
 
     pub fn quality_at(&self, x: f32) -> u8 {
-        quality_of(self.quality_pos_from_x(x))
+        QUALITY_STEPS[(self.quality_pos_from_x(x).round() as usize).min(QUALITY_STEPS.len() - 1)].1
     }
 
     pub fn on_quality_track(&self, x: f32) -> bool {
@@ -1596,19 +1566,19 @@ impl SettingsWindow {
         self.rects_for(1).iter().find(|(h, _)| *h == Hit::Quality).is_some_and(|(_, r)| x >= r[0] + (QUALITY_LABEL_W - 8.0) * s)
     }
 
-    pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        self.rects().iter().find(|(_, r)| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).map(|(h, _)| *h)
+    pub fn rect_of(&self, hit: Hit) -> Option<[f32; 4]> {
+        self.rects_for(self.tab).into_iter().find(|(h, _)| *h == hit).map(|(_, r)| r)
     }
 
-    pub fn in_title_bar(&self, y: f32) -> bool {
-        y < TITLE_H * self.scale() && self.hover != Some(Hit::Close)
+    pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.rects_for(self.tab).iter().find(|(_, r)| rect_contains(*r, x, y)).map(|(h, _)| *h)
     }
 
     pub fn track_row(&mut self) -> bool {
         let s = self.scale();
         let (x, y) = (self.cursor.0 / s, self.cursor.1 / s);
         let inside = (CARD_X..CARD_X + CARD_W).contains(&x) && y >= CARD_Y;
-        let row = if inside { Some(((y - CARD_Y) / ROW_H) as usize).filter(|&r| r < Self::row_count(self.tab)) } else { None };
+        let row = if inside { Some(((y - CARD_Y) / ROW_H) as usize).filter(|&r| r < row_count(self.tab)) } else { None };
         if row == self.mq_row {
             return false;
         }
@@ -1617,18 +1587,14 @@ impl SettingsWindow {
         let now = Instant::now();
         self.mq_t0 = now;
         if let Some((_, _, from, over, t0)) = self.mq_ret.filter(|r| Some(r.1) == row && r.0 == self.tab) {
-            let left = Self::marquee_home_left(from, now.saturating_duration_since(t0).as_secs_f32(), s);
+            let left = from - now.saturating_duration_since(t0).as_secs_f32() * MQ_SPEED * s;
             if left > 0.0 {
-                let t = Self::marquee_resume(over, left, s);
-                self.mq_t0 = now.checked_sub(std::time::Duration::from_secs_f32(t)).unwrap_or(now);
+                let t = MQ_HOLD + left.clamp(0.0, over) / over * Self::marquee_glide(over, s);
+                self.mq_t0 = now.checked_sub(Duration::from_secs_f32(t)).unwrap_or(now);
             }
             self.mq_ret = None;
         }
         true
-    }
-
-    fn marquee_home_left(from: f32, secs: f32, s: f32) -> f32 {
-        from - secs * MQ_SPEED * s
     }
 
     pub fn leave_rows(&mut self) -> bool {
@@ -1647,50 +1613,8 @@ impl SettingsWindow {
         self.mq_cur.set(None);
     }
 
-    fn marquee_resume(over: f32, at: f32, s: f32) -> f32 {
-        MQ_HOLD + at.clamp(0.0, over) / over * Self::marquee_glide(over, s)
-    }
-
     fn marquee_glide(over: f32, s: f32) -> f32 {
         (over / (MQ_SPEED * s)).max(0.6)
-    }
-
-    fn marquee_offset(over: f32, t: f32, s: f32, motion: bool) -> f32 {
-        const HOLD: f32 = MQ_HOLD;
-        let glide = Self::marquee_glide(over, s);
-        if t < HOLD || t >= 2.0 * (HOLD + glide) {
-            0.0
-        } else if !motion {
-            if t < 2.0 * HOLD + glide { over } else { 0.0 }
-        } else if t < HOLD + glide {
-            over * (t - HOLD) / glide
-        } else if t < 2.0 * HOLD + glide {
-            over
-        } else {
-            over * (1.0 - (t - 2.0 * HOLD - glide) / glide)
-        }
-    }
-
-    fn marquee_rest_left(over: f32, t: f32, s: f32, motion: bool) -> Option<f32> {
-        const HOLD: f32 = MQ_HOLD;
-        let glide = Self::marquee_glide(over, s);
-        let end = if motion { 2.0 * (HOLD + glide) } else { 2.0 * HOLD + glide };
-        if t >= end {
-            None
-        } else if t < HOLD {
-            Some(HOLD - t)
-        } else if !motion || (t >= HOLD + glide && t < 2.0 * HOLD + glide) {
-            Some(2.0 * HOLD + glide - t)
-        } else {
-            Some(0.0)
-        }
-    }
-
-    fn edge_alpha(c: f32, room: f32, offset: f32, over: f32, fade: f32) -> f32 {
-        let ramp = |d: f32, len: f32| {
-            if len > 0.0 { (d / len).clamp(0.0, 1.0) } else { 1.0 }
-        };
-        ramp(c, fade.min(offset.max(0.0))).min(ramp(room - c, fade.min((over - offset).max(0.0))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1702,9 +1626,10 @@ impl SettingsWindow {
         };
         t.draw(&mut layer, s_, -offset, pad, px, color);
         let fade = 16.0 * scale;
+        let ramp = |d: f32, len: f32| if len > 0.0 { (d / len).clamp(0.0, 1.0) } else { 1.0 };
         let data = layer.data_mut();
         for col in 0..w as usize {
-            let k = Self::edge_alpha(col as f32 + 0.5, room, offset, over, fade);
+            let k = ramp(col as f32 + 0.5, fade.min(offset.max(0.0))).min(ramp(room - (col as f32 + 0.5), fade.min((over - offset).max(0.0))));
             if k < 1.0 {
                 for row in 0..h as usize {
                     let i = (row * w as usize + col) * 4;
@@ -1714,190 +1639,38 @@ impl SettingsWindow {
                 }
             }
         }
-        pix.draw_pixmap(x.round() as i32, (y - pad).round() as i32, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        pix.draw_layer(x.round() as i32, (y - pad).round() as i32, &layer, 1.0);
     }
 
-    fn rows_text(&self, tab: usize, view: &View, t: &Text, s: f32) -> Vec<(String, String)> {
-        let folder_desc = if view.auto_save { view.save_dir.clone() } else { "Asks you where to save each time".to_string() };
-        let restore = || (RESTORE_ROW.0.to_string(), RESTORE_ROW.1.to_string());
-        match tab {
-            0 => vec![
-                ("Start with Windows".into(), if view.autostart { "Launches quietly at sign-in" } else { "Doesn't launch at sign-in" }.into()),
-                ("Appearance".into(), "Dark, light, or follow Windows".into()),
-                ("Settings folder".into(), fit_text_left(t, &view.config_dir, 11.0 * s, (CARD_W - 2.0 * CARD_PAD - 150.0) * s)),
-                ("Nested capture".into(), if view.nested { "A second shortcut can snip the capture screen itself" } else { "The capture screen itself can't be snipped" }.into()),
-                (
-                    "Explorer menu".into(),
-                    match view.shell_menu {
-                        crate::config::SHELL_OFF => "Not in the right-click menu",
-                        crate::config::SHELL_MODERN => "New menu, and Show more options",
-                        _ => "Only under Show more options",
-                    }
-                    .into(),
-                ),
-                restore(),
-            ],
-            1 => vec![
-                ("File name".into(), view.file_preview.clone()),
-                ("Save folder".into(), folder_desc),
-                ("Image format".into(), view.output_desc[0].clone()),
-                ("Compression".into(), view.output_desc[1].clone()),
-                ("Lossless".into(), view.output_desc[2].clone()),
-                ("Annotation tools".into(), if view.remember_colors { "Tools keep their last colour and style" } else { "Captures start from default tools" }.into()),
-                restore(),
-            ],
-            2 => {
-                let r = &view.rec;
-                vec![
-                    (
-                        "Format".into(),
-                        if r.mp4 {
-                            "A video (H.264): smooth and small, plays everywhere".into()
-                        } else if r.webp {
-                            "Full colour, smaller and sharper".into()
-                        } else {
-                            "Plays everywhere".into()
-                        },
-                    ),
-                    ("Frame rate".into(), "Pictures per second".into()),
-                    ("Size".into(), "Scale of the result".into()),
-                    ("Quality".into(), ["Lightest on the CPU", "Best for most screens", "Sharpest, needs a fast PC"][r.quality.min(2) as usize].into()),
-                    ("Noise filter".into(), if r.mp4 { "GIF and WebP only".into() } else { "Ignores tiny changes".into() }),
-                    (
-                        "Dithering".into(),
-                        if r.webp || r.mp4 {
-                            "GIF only".into()
-                        } else if r.dither {
-                            "Smoother gradients in GIFs".into()
-                        } else {
-                            "Gradients in GIFs may show bands".into()
-                        },
-                    ),
-                    ("Mouse pointer".into(), ["Not recorded", "Recorded", "Recorded, clicks lit"][r.pointer.min(2) as usize].into()),
-                    ("Maximum length".into(), "Stops by itself".into()),
-                    ("Start delay".into(), "Countdown before recording".into()),
-                    restore(),
-                ]
-            }
-            _ => Action::ALL.iter().map(|a| (a.title().to_string(), a.desc().to_string())).chain([restore()]).collect(),
-        }
+    fn row_desc<'v>(hit: Hit, view: &'v View, t: &Text, s: f32) -> (&'static str, Cow<'v, str>) {
+        let (title, desc) = row_text(hit, view);
+        let desc = if hit == Hit::ConfigDir {
+            Cow::Owned(fit_text_left(t, desc, 11.0 * s, (CARD_W - 2.0 * CARD_PAD - 150.0) * s))
+        } else {
+            Cow::Borrowed(desc)
+        };
+        (title, desc)
     }
 
-    fn row_inert(tab: usize, i: usize, view: &View) -> bool {
-        tab == 2 && (i == 4 && view.rec.mp4 || i == 5 && (view.rec.mp4 || view.rec.webp))
-    }
-
-    fn hotkey_width(&self, st: &Text, a: Action, view: &View, s: f32) -> f32 {
-        let chips = self.hotkey_chips(st, a, view, s);
-        chips.iter().map(|c| c.1).sum::<f32>() + 4.0 * s * chips.len().saturating_sub(1) as f32
-    }
-
-    fn hotkey_chips<'v>(&self, st: &Text, a: Action, view: &'v View, s: f32) -> Vec<(&'v str, f32)> {
+    fn hotkey_chips<'v>(&self, st: &Text, a: Action, view: &'v View, s: f32) -> (Vec<(&'v str, f32)>, f32) {
         let px = 11.5 * s;
-        if self.listening == Some(a) {
+        let chips = if self.listening == Some(a) {
             vec![("Press keys\u{2026}", st.measure("Press keys\u{2026}", px) + 20.0 * s)]
         } else if view.hotkeys[a.index()].is_empty() {
             vec![("Not set", st.measure("Not set", px) + 20.0 * s)]
         } else {
             view.hotkeys[a.index()].split(" + ").map(|k| (k, st.measure(k, px) + 16.0 * s)).collect()
-        }
+        };
+        let total = chips.iter().map(|c| c.1).sum::<f32>() + 4.0 * s * chips.len().saturating_sub(1) as f32;
+        (chips, total)
     }
 
-    fn control_state(&self, tab: usize, hit: &Hit, view: &View, now: Instant) -> (bool, bool, f32) {
-        let inert = (tab == 2 && rec_inert(*hit, &view.rec)) || (*hit == Hit::Lossless && !view.lossless_enabled);
-        let hovered = self.hover == Some(*hit) && !inert;
-        let hv = if inert { 0.0 } else { self.hv(hit, now) };
-        (inert, hovered, hv)
-    }
-
-    fn desc_room(&self, tab: usize, i: usize, view: &View, semibold: Option<&Text>, s: f32) -> (f32, bool) {
-        let x = (CARD_X + CARD_PAD) * s;
-        let is_path = tab == 1 && i == 1 && view.auto_save;
-        let (row_top, row_bottom) = (Self::row_top(i) * s, Self::row_top(i + 1) * s);
-        let ctl_left = self
-            .rects_for(tab)
-            .iter()
-            .filter(|(h, r)| !matches!(h, Hit::Close | Hit::Tab(_)) && r[1] + r[3] / 2.0 >= row_top && r[1] + r[3] / 2.0 < row_bottom)
-            .map(|(h, r)| match (h, semibold) {
-                (Hit::Hotkey(a), Some(st)) => r[0] + r[2] - self.hotkey_width(st, *a, view, s),
-                _ => r[0],
-            })
-            .fold(f32::MAX, f32::min);
-        let room = if ctl_left == f32::MAX { (CARD_W - 2.0 * CARD_PAD) * s } else { ctl_left - x - 12.0 * s };
-        (room, is_path)
-    }
-
-    fn draw_still(&self, pix: &mut Pixmap, tab: usize, view: &View, text: Option<&Text>, scrolling: &[usize]) {
-        let (s, id, pal) = (self.scale(), Transform::identity(), &self.pal);
-        let semibold = self.semibold.as_deref().or(text);
-        let rows = Self::row_count(tab);
-        glass_card(pix, CARD_X * s, CARD_Y * s, CARD_W * s, rows as f32 * ROW_H * s, 14.0 * s, s, pal);
-        for i in 1..rows {
-            if let Some(r) = Rect::from_xywh((CARD_X + CARD_PAD) * s, Self::row_top(i) * s, (CARD_W - 2.0 * CARD_PAD) * s, 1.0) {
-                pix.fill_rect(r, &paint4(pal.sep), id, None);
-            }
-        }
-
-        if let Some(t) = text {
-            for (i, (title, desc)) in self.rows_text(tab, view, t, s).iter().enumerate() {
-                let top = Self::row_top(i);
-                let x = (CARD_X + CARD_PAD) * s;
-                let inert = Self::row_inert(tab, i, view);
-                let (title_c, desc_c) = if inert { (mix(pal.dim, pal.switch_off, 0.2), mix(pal.dim, pal.switch_off, 0.45)) } else { (pal.text, pal.dim) };
-                if let Some(st) = semibold {
-                    st.draw(pix, title, x, (top + 6.0) * s, 13.0 * s, title_c);
-                }
-                if scrolling.contains(&i) {
-                    continue;
-                }
-                let (room, is_path) = self.desc_room(tab, i, view, semibold, s);
-                draw_line(t, pix, desc, x, (top + 25.0) * s, 11.0 * s, room, is_path, desc_c);
-            }
-        }
-    }
-
-    fn scrolls(&self, tab: usize, view: &View, text: Option<&Text>, now: Instant) -> Vec<Scroll> {
-        let Some(t) = text else { return Vec::new() };
-        let mut rows: Vec<usize> = Vec::new();
-        if tab == self.tab {
-            rows.extend(self.mq_row);
-        }
-        if let Some((page, row, ..)) = self.mq_ret
-            && page == tab
-            && !rows.contains(&row)
-        {
-            rows.push(row);
-        }
-        let fading = self.fade_rows(tab, now);
-        rows.retain(|r| !fading.contains(r));
-        if rows.is_empty() {
-            return Vec::new();
-        }
-        let (s, pal) = (self.scale(), &self.pal);
-        let semibold = self.semibold.as_deref().or(text);
-        let texts = self.rows_text(tab, view, t, s);
-        let mut out = Vec::new();
-        for i in rows {
-            let Some((_, desc)) = texts.get(i) else {
-                continue;
-            };
-            let desc = normalize_display(desc);
-            if needs_shaping(&desc) {
-                continue;
-            }
-            let (room, is_path) = self.desc_room(tab, i, view, semibold, s);
-            let over = if is_path { 0.0 } else { t.advance(&desc, 11.0 * s) - room };
-            if let Some(off) = self.scroll_offset(tab, i, over, now, s) {
-                let color = if Self::row_inert(tab, i, view) { mix(pal.dim, pal.switch_off, 0.45) } else { pal.dim };
-                out.push(Scroll { row: i, desc: desc.into_owned(), x: (CARD_X + CARD_PAD) * s, y: (Self::row_top(i) + 25.0) * s, room, off, over, color });
-            }
-        }
-        out.sort_by_key(|c| c.row);
-        out
-    }
-
-    fn fade_rows(&self, tab: usize, now: Instant) -> Vec<usize> {
-        if self.desc_tab == Some(tab) { self.desc_fx.rows(now) } else { Vec::new() }
+    fn desc_room(&self, tab: usize, i: usize, v: &View, st: Option<&Text>, s: f32) -> (f32, bool) {
+        let (x, y0, y1) = ((CARD_X + CARD_PAD) * s, Self::row_top(i) * s, Self::row_top(i + 1) * s);
+        let left = self.rects_for(tab).into_iter().filter(|(h, r)| !matches!(h, Hit::Close | Hit::Tab(_)) && r[1] + r[3] / 2.0 >= y0 && r[1] + r[3] / 2.0 < y1);
+        let min = left.map(|(h, r)| if let (Hit::Hotkey(a), Some(st)) = (h, st) { r[0] + r[2] - self.hotkey_chips(st, a, v, s).1 } else { r[0] }).fold(f32::MAX, f32::min);
+        let w = if min == f32::MAX { (CARD_W - 2.0 * CARD_PAD) * s } else { min - x - 12.0 * s };
+        (w, tab == 1 && i == 1 && v.auto_save)
     }
 
     fn update_descs(&mut self, view: &View, text: Option<&Text>, now: Instant) {
@@ -1905,579 +1678,235 @@ impl SettingsWindow {
         let s = self.scale();
         let tab = self.tab;
         let reset = self.desc_tab != Some(tab) || self.desc_scale != s;
-        if !reset && self.desc_view.as_ref().is_some_and(|v| v.alike(view, tab)) {
+        let same_view = self.desc_view.as_ref().is_some_and(|v| {
+            v == view || (tab != 1 && v.file_preview != view.file_preview && {
+                let mut same = v.clone();
+                same.file_preview.clone_from(&view.file_preview);
+                same == *view
+            })
+        });
+        if !reset && same_view {
             return;
         }
         self.desc_tab = Some(tab);
         self.desc_scale = s;
         self.desc_view = Some(view.clone());
-        let texts = self.rows_text(tab, view, t, s);
-        let rows: Vec<(usize, &str, bool)> = texts.iter().enumerate().map(|(i, (_, d))| (i, d.as_str(), !(tab == 1 && i == 0))).collect();
+        let descs: Vec<Cow<'_, str>> = row_hits(tab).map(|hit| Self::row_desc(hit, view, t, s).1).collect();
+        let rows: Vec<(usize, &str, bool)> = descs.iter().enumerate().map(|(i, d)| (i, d.as_ref(), !(tab == 1 && i == 0))).collect();
         self.desc_fx.update(&rows, now, reset);
-    }
-
-    fn fades(&self, view: &View, text: Option<&Text>, now: Instant) -> Vec<Fade> {
-        let rows = self.fade_rows(self.tab, now);
-        let Some(t) = text.filter(|_| !rows.is_empty()) else {
-            return Vec::new();
-        };
-        let (s, pal) = (self.scale(), &self.pal);
-        let semibold = self.semibold.as_deref().or(text);
-        let texts = self.rows_text(self.tab, view, t, s);
-        let mut out = Vec::new();
-        for row in rows {
-            let (Some((_, to)), Some((from, p))) = (texts.get(row), self.desc_fx.fading(row, now)) else {
-                continue;
-            };
-            let (from, to) = (normalize_display(from), normalize_display(to));
-            if needs_shaping(&from) || needs_shaping(&to) {
-                continue;
-            }
-            let (room, is_path) = self.desc_room(self.tab, row, view, semibold, s);
-            let fit = |d: &str| {
-                if is_path { fit_text_left(t, d, 11.0 * s, room) } else { fit_text(t, d, 11.0 * s, room) }
-            };
-            let color = if Self::row_inert(self.tab, row, view) { mix(pal.dim, pal.switch_off, 0.45) } else { pal.dim };
-            out.push(Fade { row, from: fit(&from), to: fit(&to), p, x: (CARD_X + CARD_PAD) * s, y: (Self::row_top(row) + 25.0) * s, room, color });
-        }
-        out.sort_by_key(|c| c.row);
-        out
     }
 
     fn scroll_offset(&self, tab: usize, i: usize, over: f32, now: Instant, s: f32) -> Option<f32> {
         if !(over > 0.5 && (tab == self.tab || self.mq_ret.is_some_and(|r| r.0 == tab))) {
             return None;
         }
-        let hovered = tab == self.tab && self.mq_row == Some(i);
-        let (off, going, rest) = if hovered {
-            let t = now.saturating_duration_since(self.mq_t0).as_secs_f32();
-            let motion = animations_on();
-            let off = Self::marquee_offset(over, t, s, motion);
-            self.mq_cur.set(Some((i, off, over)));
-            (off, true, Self::marquee_rest_left(over, t, s, motion))
+        let (off, rest) = if tab == self.tab && self.mq_row == Some(i) {
+            let (t, g) = (now.saturating_duration_since(self.mq_t0).as_secs_f32(), Self::marquee_glide(over, s));
+            let res = if t < MQ_HOLD {
+                (0.0, Some(MQ_HOLD - t))
+            } else if !animations_on() {
+                if t < 2.0 * MQ_HOLD + g { (over, Some(2.0 * MQ_HOLD + g - t)) } else { (0.0, None) }
+            } else if t < MQ_HOLD + g {
+                (over * (t - MQ_HOLD) / g, Some(0.0))
+            } else if t < 2.0 * MQ_HOLD + g {
+                (over, Some(2.0 * MQ_HOLD + g - t))
+            } else if t < 2.0 * (MQ_HOLD + g) {
+                (over * (1.0 - (t - 2.0 * MQ_HOLD - g) / g), Some(0.0))
+            } else {
+                (0.0, None)
+            };
+            self.mq_cur.set(Some((i, res.0, over)));
+            res
         } else if let Some((_, _, from, _, t0)) = self.mq_ret.filter(|r| r.0 == tab && r.1 == i) {
-            let left = Self::marquee_home_left(from, now.saturating_duration_since(t0).as_secs_f32(), s);
-            (left.max(0.0), left > 0.0, Some(0.0))
+            let left = from - now.saturating_duration_since(t0).as_secs_f32() * MQ_SPEED * s;
+            if left <= 0.0 { return None; }
+            (left, Some(0.0))
         } else {
-            (0.0, false, None)
-        };
-        if !going {
             return None;
-        }
-        if let Some(rest) = rest {
-            self.mq_gap.set(Some(self.mq_gap.get().map_or(rest, |g| g.min(rest))));
+        };
+        if let Some(r) = rest {
+            self.mq_gap.set(Some(self.mq_gap.get().map_or(r, |g| g.min(r))));
         }
         Some(off)
     }
 
-    fn draw_scroll(&self, pix: &mut Pixmap, t: &Text, c: &Scroll) {
-        let s = self.scale();
-        Self::draw_scrolled(t, pix, &c.desc, c.x, c.y, 11.0 * s, c.room, c.off, c.over, c.color, s);
-    }
-
     fn draw_page(&self, pix: &mut Pixmap, tab: usize, view: &View, text: Option<&Text>, now: Instant) {
-        let scrolls = self.scrolls(tab, view, text, now);
-        let scrolling: Vec<usize> = scrolls.iter().map(|c| c.row).collect();
-        self.draw_still(pix, tab, view, text, &scrolling);
+        let (s, pal) = (self.scale(), self.pal);
+        let sb_arc = self.semibold.clone();
+        let sb = sb_arc.as_deref().or(text);
+        let rows = row_count(tab);
+        let cr = [CARD_X * s, CARD_Y * s, CARD_W * s, rows as f32 * ROW_H * s];
+        glass_card(pix, cr, 14.0 * s, s, &pal);
+        for i in 1..rows {
+            let sr = [(CARD_X + CARD_PAD) * s, Self::row_top(i) * s, (CARD_W - 2.0 * CARD_PAD) * s, 1.0];
+            pix.fill_box(sr, &paint4(pal.sep));
+        }
         if let Some(t) = text {
-            for c in &scrolls {
-                self.draw_scroll(pix, t, c);
+            let x = (CARD_X + CARD_PAD) * s;
+            for (i, hit) in row_hits(tab).enumerate() {
+                let (title, desc) = Self::row_desc(hit, view, t, s);
+                let (top, y, px) = (Self::row_top(i), (Self::row_top(i) + 25.0) * s, 11.0 * s);
+                let inert = page_inert(tab, hit, view);
+                let (tc, dc) = if inert { (mix(pal.dim, pal.switch_off, 0.2), mix(pal.dim, pal.switch_off, 0.45)) } else { (pal.text, pal.dim) };
+                if let Some(st) = sb {
+                    st.draw(pix, title, x, (top + 6.0) * s, 13.0 * s, tc);
+                }
+                let (room, path) = self.desc_room(tab, i, view, sb, s);
+                if tab == self.tab && let Some((from, p)) = self.desc_fx.fading(i, now) {
+                    let (a, b) = (normalize_display(from), normalize_display(&desc));
+                    if !needs_shaping(&a) && !needs_shaping(&b) {
+                        let (fa, fb) = (fit_text_edge(t, &a, px, room, path), fit_text_edge(t, &b, px, room, path));
+                        fade_text(t, pix, &fa, &fb, p, x, y, px, room, dc, s);
+                        continue;
+                    }
+                }
+                if (tab == self.tab && self.mq_row == Some(i)) || self.mq_ret.is_some_and(|r| r.0 == tab && r.1 == i) {
+                    let norm = normalize_display(&desc);
+                    let over = if path || needs_shaping(&norm) { 0.0 } else { t.advance(&norm, px) - room };
+                    if let Some(off) = self.scroll_offset(tab, i, over, now, s) {
+                        Self::draw_scrolled(t, pix, &norm, x, y, px, room, off, over, dc, s);
+                        continue;
+                    }
+                }
+                draw_line(t, pix, &desc, x, y, px, room, path, dc);
             }
         }
-        self.draw_controls(pix, tab, view, text, now, None);
+        self.draw_controls(pix, tab, view, text, now);
     }
 
-    fn draw_controls(&self, pix: &mut Pixmap, tab: usize, view: &View, text: Option<&Text>, now: Instant, only: Option<LiveId>) {
-        let (s, id, pal) = (self.scale(), Transform::identity(), &self.pal);
-        let semibold = self.semibold.as_deref().or(text);
-        for (hit, r) in self.rects_for(tab).iter() {
-            if only.is_some_and(|o| o != Self::live_of(*hit)) {
+    fn draw_quality(&self, pix: &mut Pixmap, r: [f32; 4], sb: Option<&Text>, now: Instant) {
+        let (s, pal) = (self.scale(), &self.pal);
+        let en = self.quality_on.value(now, PILL_MS, EASE_OUT).clamp(0.0, 1.0);
+        let (x0, x1) = (r[0] + QUALITY_LABEL_W * s, r[0] + r[2] - 8.0 * s);
+        let last = (QUALITY_STEPS.len() - 1) as f32;
+        let pos = self.quality.pos.value(now, self.quality.ms, self.quality.ease).clamp(0.0, last);
+        let (t01, cy, th) = (pos / last, r[1] + r[3] / 2.0, 4.0 * s);
+        if let Some(t) = sb {
+            let step = if en >= 1.0 { (pos.round() as usize).min(last as usize) } else { self.quality_step };
+            let (lbl, a) = if en >= 0.5 { (QUALITY_STEPS[step].0, 2.0 * en - 1.0) } else { ("Lossless", 1.0 - 2.0 * en) };
+            let x = r[0] + (QUALITY_LABEL_W - 12.0) * s / 2.0;
+            t.draw_centered_alpha(pix, lbl, x, cy, 11.5 * s, mix(pal.dim, pal.text, en), a.clamp(0.0, 1.0));
+        }
+        let trk = [x0, cy - th / 2.0, x1 - x0, th];
+        fill_round_rect(pix, trk, th / 2.0, &paint(pal.switch_off, 230));
+        let fill = [x0, cy - th / 2.0, ((x1 - x0) * t01).max(th), th];
+        if let Some(p) = rrect4(fill, th / 2.0) {
+            if en < 1.0 {
+                let c = paint(mix(pal.switch_off, pal.dim, 0.5), 220);
+                pix.fill_p(&p, &c);
+            }
+            if en > 0.0 {
+                let a = accent_paint_a(fill, (255.0 * en) as u8);
+                pix.fill_p(&p, &a);
+            }
+        }
+        if en > 0.0 {
+            let kx = x0 + (x1 - x0) * t01;
+            if let Some(p) = PathBuilder::from_circle(kx, cy, (5.0 + 2.0 * en) * s) {
+                pix.fill_p(&p, &paint([255, 255, 255], (255.0 * en) as u8));
+                let (rc, ra) = if pal.dark { ([255; 3], 40.0) } else { ([20, 32, 64], 60.0) };
+                let st = paint(rc, (ra * en) as u8);
+                pix.stroke_p(&p, &st, 1.0_f32.max(s * 0.75));
+            }
+        }
+    }
+
+    fn draw_controls(&self, pix: &mut Pixmap, tab: usize, view: &View, text: Option<&Text>, now: Instant) {
+        let (s, pal) = (self.scale(), &self.pal);
+        let sb = self.semibold.as_deref().or(text);
+        let knobs = [Hit::Autostart, Hit::AutoSave, Hit::RememberColors, Hit::Nested, Hit::Lossless, Hit::RecDither, Hit::PrivDesktop, Hit::PrivTaskbar];
+        for (hit, r) in self.rects_for(tab) {
+            let inert = page_inert(tab, hit, view) || (hit == Hit::Lossless && !view.lossless_enabled);
+            let hovered = self.hover == Some(hit) && !inert;
+            let (hv, cy) = (if inert { 0.0 } else { self.hv(&hit, now) }, r[1] + r[3] / 2.0);
+            if let Some(k) = knobs.iter().position(|h| *h == hit) {
+                let v = self.knobs[k].value(now, KNOB_MS, EASE_SPRING);
+                let a = [230, 255, 110][usize::from(hovered) + 2 * usize::from(inert)];
+                draw_switch_track(pix, r, v, hv, a, s, pal);
+                draw_switch_knob(pix, r, v, 0.0, inert, s);
                 continue;
             }
-            let (inert, hovered, hv) = self.control_state(tab, hit, view, now);
-            let r = *r;
-            match *hit {
-                Hit::Close | Hit::Tab(_) => {}
-                Hit::Autostart | Hit::AutoSave | Hit::RememberColors | Hit::Nested | Hit::Lossless | Hit::RecDither => {
-                    let idx = Self::knob_index(*hit);
-                    let v = self.knobs[idx].value(now, KNOB_MS, EASE_SPRING);
-                    let fill_t = v.clamp(0.0, 1.0);
-                    if let Some(p) = rrect(r[0], r[1], r[2], r[3], r[3] / 2.0) {
-                        pix.fill_path(
-                            &p,
-                            &paint(
-                                pal.switch_off,
-                                if inert {
-                                    110
-                                } else if hovered {
-                                    255
-                                } else {
-                                    230
-                                },
-                            ),
-                            FillRule::Winding,
-                            id,
-                            None,
-                        );
-                        if fill_t > 0.0 {
-                            pix.fill_path(&p, &accent_paint_a(r, (fill_t * 255.0) as u8), FillRule::Winding, id, None);
-                        }
-                    }
-                    let knob = r[3] / 2.0 - 2.5 * s;
-                    let (x_off, x_on) = (r[0] + r[3] / 2.0, r[0] + r[2] - r[3] / 2.0);
-                    let (ky, kx) = (r[1] + r[3] / 2.0, x_off + (x_on - x_off) * v);
-                    if hv > 0.0
-                        && let Some(p) = rrect(r[0], r[1], r[2], r[3], r[3] / 2.0)
-                    {
-                        pix.stroke_path(&p, &accent_paint_a(r, (150.0 * hv) as u8), &Stroke { width: 1.5 * s, ..Default::default() }, id, None);
-                    }
-                    if let Some(p) = PathBuilder::from_circle(kx, ky + 0.8 * s, knob) {
-                        pix.fill_path(&p, &paint([0, 6, 20], if inert { 0 } else { 55 }), FillRule::Winding, id, None);
-                    }
-                    if let Some(p) = PathBuilder::from_circle(kx, ky, knob) {
-                        pix.fill_path(&p, &paint([255, 255, 255], if inert { 150 } else { 255 }), FillRule::Winding, id, None);
-                    }
+            match hit {
+                Hit::Close | Hit::Tab(_) | Hit::Seg(_, 1..) => {}
+                Hit::Seg(g, 0) => {
+                    let gu = (g as usize).min(SEG_GROUPS - 1);
+                    let ls = SEG_SPEC[gu].0;
+                    let tr = [r[0], r[1], self.seg_w[gu] * ls.len() as f32 * s, r[3]];
+                    let v = self.segs[gu].value(now, PILL_MS, EASE_PILL);
+                    let shv = |i| self.hv(&Hit::Seg(g, i), now);
+                    draw_seg(pix, tr, ls, v, 0.0, inert, shv, sb, 11.5 * s, pal, s);
                 }
-                Hit::Seg(g, i) => {
-                    let Some(t) = semibold else { continue };
-                    let g = (g as usize).min(SEG_GROUPS - 1);
-                    let (count, sw) = (seg_count(g), self.seg_w[g]);
-                    let label = seg_labels(g).get(i).copied().unwrap_or_default();
-                    let live = !inert;
-                    let segv = self.segs[g].value(now, PILL_MS, EASE_PILL);
-                    if i == 0 {
-                        let track = [r[0], r[1], sw * count as f32 * s, r[3]];
-                        if let Some(p) = rrect(track[0], track[1], track[2], track[3], track[3] / 2.0) {
-                            pix.fill_path(&p, &paint4(pal.field), FillRule::Winding, id, None);
-                            let border = if pal.dark { paint([255, 255, 255], 30) } else { paint([20, 32, 64], 34) };
-                            pix.stroke_path(&p, &border, &Stroke { width: 1.0_f32.max(s * 0.75), ..Default::default() }, id, None);
-                        }
-                        let hl = [r[0] + 2.0 * s + segv * sw * s, r[1] + 2.0 * s, sw * s - 4.0 * s, r[3] - 4.0 * s];
-                        if let Some(p) = rrect(hl[0], hl[1], hl[2], hl[3], hl[3] / 2.0) {
-                            pix.fill_path(&p, &if inert { accent_paint_a(hl, 70) } else { accent_paint(hl) }, FillRule::Winding, id, None);
-                        }
-                    }
-                    let near = (1.0 - (segv - i as f32).abs()).clamp(0.0, 1.0);
-                    let amount = if live { hv * (1.0 - near) } else { 0.0 };
-                    if amount > 0.0 {
-                        let seg = [r[0] + 2.0 * s, r[1] + 2.0 * s, r[2] - 4.0 * s, r[3] - 4.0 * s];
-                        if let Some(p) = rrect(seg[0], seg[1], seg[2], seg[3], seg[3] / 2.0) {
-                            pix.fill_path(&p, &paint([pal.lift[0], pal.lift[1], pal.lift[2]], (pal.lift[3] as f32 * amount) as u8), FillRule::Winding, id, None);
-                        }
-                    }
-                    let idle = if live { mix(pal.dim, pal.text, amount) } else { mix(pal.dim, pal.switch_off, 0.35) };
-                    let c = mix(idle, [255, 255, 255], if inert { near * 0.6 } else { near });
-                    t.draw_centered(pix, label, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 11.5 * s, c);
-                }
-                Hit::Quality => {
-                    let en = self.quality_on.value(now, PILL_MS, EASE_OUT).clamp(0.0, 1.0);
-                    let (x0, x1) = (r[0] + QUALITY_LABEL_W * s, r[0] + r[2] - 8.0 * s);
-                    let cy = r[1] + r[3] / 2.0;
-                    let steps = crate::config::QUALITY_STEPS;
-                    let last = (steps.len() - 1) as f32;
-                    let pos = self.quality.value(now).clamp(0.0, last);
-                    let t01 = pos / last;
-                    if let Some(t) = semibold {
-                        let step = if en >= 1.0 { (pos.round() as usize).min(steps.len() - 1) } else { self.quality_step };
-                        let (name, a) = quality_name(en, step);
-                        let label = name.map_or("Lossless", |i| steps[i].0);
-                        t.draw_centered_alpha(pix, label, r[0] + (QUALITY_LABEL_W - 12.0) * s / 2.0, cy, 11.5 * s, mix(pal.dim, pal.text, en), a);
-                    }
-                    let th = 4.0 * s;
-                    if let Some(p) = rrect(x0, cy - th / 2.0, x1 - x0, th, th / 2.0) {
-                        pix.fill_path(&p, &paint(pal.switch_off, 230), FillRule::Winding, id, None);
-                    }
-                    let fill = [x0, cy - th / 2.0, ((x1 - x0) * t01).max(th), th];
-                    if let Some(p) = rrect(fill[0], fill[1], fill[2], fill[3], th / 2.0) {
-                        if en < 1.0 {
-                            pix.fill_path(&p, &paint(mix(pal.switch_off, pal.dim, 0.5), 220), FillRule::Winding, id, None);
-                        }
-                        if en > 0.0 {
-                            pix.fill_path(&p, &accent_paint_a(fill, (255.0 * en) as u8), FillRule::Winding, id, None);
-                        }
-                    }
-                    if en > 0.0 {
-                        let alpha = (255.0 * en) as u8;
-                        let kx = x0 + (x1 - x0) * t01;
-                        if let Some(p) = PathBuilder::from_circle(kx, cy, (5.0 + 2.0 * en) * s) {
-                            pix.fill_path(&p, &paint([255, 255, 255], alpha), FillRule::Winding, id, None);
-                            let ring = if pal.dark { paint([255, 255, 255], (40.0 * en) as u8) } else { paint([20, 32, 64], (60.0 * en) as u8) };
-                            pix.stroke_path(&p, &ring, &Stroke { width: 1.0_f32.max(s * 0.75), ..Default::default() }, id, None);
-                        }
-                    }
-                }
-                Hit::Hotkey(action) => {
-                    let Some(t) = semibold else { continue };
+                Hit::Quality => self.draw_quality(pix, r, sb, now),
+                Hit::Hotkey(a) => {
+                    let Some(t) = sb else { continue };
                     let (ch, gap, px) = (22.0 * s, 4.0 * s, 11.5 * s);
-                    let cy = r[1] + r[3] / 2.0;
-                    let listening = self.listening == Some(action);
-                    let color = if !listening && view.hotkeys[action.index()].is_empty() { pal.dim } else { pal.text };
-                    let chips = self.hotkey_chips(t, action, view, s);
-                    let mut x = r[0] + r[2] - chips.iter().map(|c| c.1).sum::<f32>() - gap * (chips.len().saturating_sub(1)) as f32;
-                    for (k, w) in &chips {
-                        let chip = [x, cy - ch / 2.0, *w, ch];
-                        glass_chip(pix, chip, if listening { 1.0 } else { hv }, listening, s, pal);
-                        t.draw_centered(pix, k, chip[0] + chip[2] / 2.0, cy, px, color);
+                    let listen = self.listening == Some(a);
+                    let c = if !listen && view.hotkeys[a.index()].is_empty() { pal.dim } else { pal.text };
+                    let (chips, tot) = self.hotkey_chips(t, a, view, s);
+                    let mut x = r[0] + r[2] - tot;
+                    let lv = if listen { 1.0 } else { hv };
+                    for (k, w) in chips {
+                        let cr = [x, cy - ch / 2.0, w, ch];
+                        glass_chip(pix, cr, lv, listen, s, pal);
+                        t.draw_centered(pix, k, x + w / 2.0, cy, px, c);
                         x += w + gap;
                     }
                 }
                 Hit::FileName => {
-                    if let Some(p) = rrect(r[0], r[1], r[2], r[3], 8.0 * s) {
-                        pix.fill_path(&p, &paint4(if self.editing_name { pal.field_edit } else { pal.field }), FillRule::Winding, id, None);
-                        let (border, width) = if self.editing_name {
-                            (accent_paint(r), 1.5 * s)
-                        } else {
-                            let b = if pal.dark { paint([255, 255, 255], if hovered { 70 } else { 36 }) } else { paint([20, 32, 64], if hovered { 110 } else { 60 }) };
-                            (b, 1.0_f32.max(s * 0.75))
-                        };
-                        pix.stroke_path(&p, &border, &Stroke { width, ..Default::default() }, id, None);
-                    }
+                    draw_panel_field(pix, r, self.editing_name, u8::from(hovered) as f32, s, pal);
                     if let Some(t) = text {
-                        let ty = r[1] + r[3] / 2.0 - t.line_height(12.0 * s) / 2.0;
+                        let (lh, ty) = (t.line_height(12.0 * s), cy - t.line_height(12.0 * s) / 2.0);
                         let end = draw_line(t, pix, &view.file_name, r[0] + 9.0 * s, ty, 12.0 * s, r[2] - 20.0 * s, true, pal.text);
                         if self.editing_name {
-                            let cx = (r[0] + 9.0 * s + end + 1.0 * s).round();
-                            if let Some(c) = Rect::from_xywh(cx, ty + 1.0 * s, 1.5 * s, t.line_height(12.0 * s) - 2.0 * s) {
-                                pix.fill_rect(c, &paint(pal.text, 255), id, None);
-                            }
+                            draw_caret(pix, (r[0] + 10.0 * s + end).round(), ty, lh, s, pal.text);
                         }
                     }
                 }
-                Hit::ConfigDir | Hit::ConfigReset => {
-                    let live = *hit == Hit::ConfigDir || view.config_custom;
-                    glass_chip(pix, r, if live { hv } else { 0.0 }, false, s, pal);
-                    if let Some(t) = semibold {
-                        let label = if *hit == Hit::ConfigDir { "Choose…" } else { "Reset" };
-                        t.draw_centered(pix, label, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 11.5 * s, if live { pal.text } else { mix(pal.dim, pal.switch_off, 0.35) });
-                    }
-                }
-                Hit::RestoreDefaults => {
-                    glass_chip(pix, r, hv, false, s, pal);
-                    if let Some(t) = semibold {
-                        t.draw_centered(pix, "Restore", r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 11.5 * s, pal.text);
-                    }
-                }
-                Hit::ToolsReset => {
-                    let live = view.tools_remembered;
-                    glass_chip(pix, r, if live { hv } else { 0.0 }, false, s, pal);
-                    if let Some(t) = semibold {
-                        t.draw_centered(pix, "Clear", r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 11.5 * s, if live { pal.text } else { mix(pal.dim, pal.switch_off, 0.35) });
-                    }
-                }
-                Hit::SaveDirReset => {
-                    let live = view.save_dir_custom;
-                    glass_chip(pix, r, if live { hv } else { 0.0 }, false, s, pal);
-                    if let Some(t) = semibold {
-                        t.draw_centered(pix, "Default", r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 11.5 * s, if live { pal.text } else { mix(pal.dim, pal.switch_off, 0.35) });
-                    }
-                }
-                Hit::ChooseFolder => {
-                    glass_chip(pix, r, hv, false, s, pal);
-                    if let Some(t) = semibold {
-                        t.draw_centered(pix, "Choose…", r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 11.5 * s, pal.text);
+                _ => {
+                    let (lbl, live) = match hit {
+                        Hit::ConfigDir | Hit::ChooseFolder | Hit::PrivApps => ("Choose…", true),
+                        Hit::ConfigReset => ("Reset", view.config_custom),
+                        Hit::RestoreDefaults => ("Restore", true),
+                        Hit::ToolsReset => ("Clear", view.tools_remembered),
+                        _ => ("Default", view.save_dir_custom),
+                    };
+                    let lv = if live { hv } else { 0.0 };
+                    glass_chip(pix, r, lv, false, s, pal);
+                    if let Some(t) = sb {
+                        let c = if live { pal.text } else { mix(pal.dim, pal.switch_off, 0.35) };
+                        let cx = r[0] + r[2] / 2.0;
+                        t.draw_centered(pix, lbl, cx, cy, 11.5 * s, c);
                     }
                 }
             }
         }
     }
 
-    fn draw_title(&self, pix: &mut Pixmap, text: Option<&Text>) {
-        let (s, id, pal) = (self.scale(), Transform::identity(), &self.pal);
-        let semibold = self.semibold.as_deref().or(text);
-        if let Some((_, icon)) = &self.icon {
-            pix.draw_pixmap((14.0 * s).round() as i32, ((TITLE_H - 16.0) / 2.0 * s).round() as i32, icon.as_ref(), &PixmapPaint::default(), id, None);
-        }
-        if let Some(t) = semibold {
-            t.draw(pix, "Settings", 38.0 * s, (TITLE_H / 2.0 - 8.5) * s, 12.5 * s, pal.dim);
-        }
-    }
-
     fn draw_tabs(&self, pix: &mut Pixmap, text: Option<&Text>, now: Instant) {
-        let (s, id, pal) = (self.scale(), Transform::identity(), &self.pal);
+        let (s, pal) = (self.scale(), &self.pal);
         let semibold = self.semibold.as_deref().or(text);
         let pill_x = self.pill.value(now, PILL_MS, EASE_PILL);
-        let pill_rect = [(CARD_X + pill_x * TAB_STEP) * s, TABS_Y * s, 84.0 * s, TAB_H * s];
-        if let Some(p) = rrect(pill_rect[0], pill_rect[1], pill_rect[2], pill_rect[3], pill_rect[3] / 2.0) {
-            pix.fill_path(&p, &accent_paint(pill_rect), FillRule::Winding, id, None);
-        }
-        for (hit, r) in self.rects().iter() {
+        let pill_rect = [(CARD_X + pill_x * TAB_STEP) * s, TABS_Y * s, TAB_W * s, TAB_H * s];
+        fill_accent_pill(pix, pill_rect, 255);
+        for (hit, r) in self.rects_for(self.tab).iter() {
             let Hit::Tab(i) = *hit else { continue };
             let hv = self.hv(hit, now);
             let r = *r;
             let near = (1.0 - (pill_x - i as f32).abs()).clamp(0.0, 1.0);
             let amount = hv * (1.0 - near);
-            if amount > 0.0
-                && let Some(p) = rrect(r[0], r[1], r[2], r[3], r[3] / 2.0)
-            {
-                pix.fill_path(&p, &paint([pal.lift[0], pal.lift[1], pal.lift[2]], (pal.lift[3] as f32 * amount) as u8), FillRule::Winding, id, None);
+            if amount > 0.0 {
+                fill_hover_pill(pix, r, (pal.lift[3] as f32 * amount) as u8, pal);
             }
+            let c = mix(mix(pal.dim, pal.text, amount), [255, 255, 255], near);
+            let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
             if let Some(t) = semibold {
-                let c = mix(mix(pal.dim, pal.text, amount), [255, 255, 255], near);
-                t.draw_centered(pix, TABS[i], r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 12.0 * s, c);
+                t.draw_centered(pix, TABS[i], cx, cy, 12.0 * s, c);
             }
         }
     }
 
-    fn draw_close(&self, pix: &mut Pixmap, now: Instant) {
-        let (s, id, pal) = (self.scale(), Transform::identity(), &self.pal);
-        let r = [(W - 40.0) * s, 6.0 * s, 28.0 * s, 28.0 * s];
-        let hv = self.hv(&Hit::Close, now);
-        if hv > 0.0
-            && let Some(p) = PathBuilder::from_circle(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, r[2] / 2.0)
-        {
-            pix.fill_path(&p, &paint([pal.lift[0], pal.lift[1], pal.lift[2]], (pal.lift[3] as f32 * hv) as u8), FillRule::Winding, id, None);
-        }
-        let (cx, cy, k) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, 4.5 * s);
-        let c = mix(pal.dim, pal.text, hv);
-        let mut pb = PathBuilder::new();
-        pb.move_to(cx - k, cy - k);
-        pb.line_to(cx + k, cy + k);
-        pb.move_to(cx + k, cy - k);
-        pb.line_to(cx - k, cy + k);
-        if let Some(p) = pb.finish() {
-            let st = Stroke { width: 1.4 * s, line_cap: tiny_skia::LineCap::Round, ..Default::default() };
-            pix.stroke_path(&p, &paint(c, 255), &st, id, None);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_live(&self, pix: &mut Pixmap, id: LiveId, view: &View, text: Option<&Text>, now: Instant, scrolls: &[Scroll], fades: &[Fade], lines: &[Line]) {
-        match id {
-            LiveId::Tabs => self.draw_tabs(pix, text, now),
-            LiveId::Close => self.draw_close(pix, now),
-            LiveId::Scroll(row) => {
-                if let (Some(t), Some(c)) = (text, scrolls.iter().find(|c| c.row == row)) {
-                    self.draw_scroll(pix, t, c);
-                }
-            }
-            LiveId::Fade(row) => {
-                if let (Some(t), Some(c)) = (text, fades.iter().find(|c| c.row == row)) {
-                    fade_text(t, pix, &c.from, &c.to, c.p, c.x, c.y, 11.0 * self.scale(), c.room, c.color, self.scale());
-                }
-            }
-            LiveId::Control(_) => self.draw_controls(pix, self.tab, view, text, now, Some(id)),
-            LiveId::Status => {
-                if let Some(t) = text {
-                    for l in lines {
-                        self.draw_status(pix, t, &l.msg, l.is_err, l.opacity, l.y);
-                    }
-                }
-            }
-        }
-    }
-
-    fn live_of(hit: Hit) -> LiveId {
-        match hit {
-            Hit::Close => LiveId::Close,
-            Hit::Tab(_) => LiveId::Tabs,
-            Hit::Seg(g, _) => LiveId::Control(Hit::Seg(g, 0)),
-            h => LiveId::Control(h),
-        }
-    }
-
-    fn knob_index(hit: Hit) -> usize {
-        match hit {
-            Hit::Autostart => 0,
-            Hit::AutoSave => 1,
-            Hit::RememberColors => 2,
-            Hit::Nested => 3,
-            Hit::Lossless => 4,
-            _ => 5,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn lives(&self, view: &View, text: Option<&Text>, now: Instant, scrolls: &[Scroll], fades: &[Fade], lines: &[Line], size: (u32, u32)) -> Vec<Live> {
+    fn draw_switching(&mut self, pix: &mut Pixmap, view: &View, text: Option<&Text>, now: Instant) -> bool {
         let s = self.scale();
-        let semibold = self.semibold.as_deref().or(text);
-        let area = |x0: f32, y0: f32, x1: f32, y1: f32| -> [i32; 4] {
-            [x0.floor().max(0.0) as i32, y0.floor().max(0.0) as i32, (x1.ceil().max(0.0) as i32).min(size.0 as i32), (y1.ceil().max(0.0) as i32).min(size.1 as i32)]
-        };
-        let around = |r: [f32; 4], m: f32| area(r[0] - m, r[1] - m, r[0] + r[2] + m, r[1] + r[3] + m);
-        let mut out: Vec<Live> = Vec::new();
-
-        let pill_x = self.pill.value(now, PILL_MS, EASE_PILL);
-        let mut sig = Sig::new(1).f(pill_x);
-        for i in 0..TABS.len() {
-            sig = sig.f(self.hv(&Hit::Tab(i), now));
-        }
-        out.push(Live {
-            id: LiveId::Tabs,
-            area: area((CARD_X - 24.0) * s, (TABS_Y - 4.0) * s, (CARD_X + (TABS.len() - 1) as f32 * TAB_STEP + 84.0 + 24.0) * s, (TABS_Y + TAB_H + 4.0) * s),
-            sig: sig.0,
-        });
-        out.push(Live { id: LiveId::Close, area: around([(W - 40.0) * s, 6.0 * s, 28.0 * s, 28.0 * s], 4.0 * s), sig: Sig::new(2).f(self.hv(&Hit::Close, now)).0 });
-
-        for c in scrolls {
-            let (px, pad) = (11.0 * s, 3.0 * s);
-            out.push(Live {
-                id: LiveId::Scroll(c.row),
-                area: area(c.x.round(), (c.y - pad).round(), c.x.round() + c.room.ceil().max(1.0), (c.y - pad).round() + (px * 1.9 + pad * 2.0).ceil().max(1.0)),
-                sig: Sig::new(3).u(c.row as u64).f(c.off).f(c.over).0,
-            });
-        }
-
-        for c in fades {
-            let r = fade_rect(c.x, c.y, 11.0 * s, c.room, s);
-            let mut sig = Sig::new(11).u(c.row as u64).f(c.p);
-            for b in c.from.bytes().chain([0]).chain(c.to.bytes()) {
-                sig = sig.u(b as u64);
-            }
-            out.push(Live { id: LiveId::Fade(c.row), area: area(r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32), sig: sig.0 });
-        }
-
-        for (hit, r) in self.rects().iter() {
-            if matches!(hit, Hit::Close | Hit::Tab(_)) {
-                continue;
-            }
-            let (inert, hovered, hv) = self.control_state(self.tab, hit, view, now);
-            let (a, sig) = match *hit {
-                Hit::Autostart | Hit::AutoSave | Hit::RememberColors | Hit::Nested | Hit::Lossless | Hit::RecDither => {
-                    let v = self.knobs[Self::knob_index(*hit)].value(now, KNOB_MS, EASE_SPRING);
-                    (around(*r, 10.0 * s), Sig::new(4).f(v).f(hv).b(hovered).b(inert))
-                }
-                Hit::Seg(g, _) => {
-                    let g = (g as usize).min(SEG_GROUPS - 1);
-                    let segv = self.segs[g].value(now, PILL_MS, EASE_PILL);
-                    (around(*r, 8.0 * s), Sig::new(5).f(segv).f(hv).b(inert))
-                }
-                Hit::Quality => {
-                    let en = self.quality_on.value(now, PILL_MS, EASE_OUT);
-                    (around(*r, 6.0 * s), Sig::new(6).f(en).f(self.quality.value(now)).u(self.quality_step as u64))
-                }
-                Hit::Hotkey(a) => {
-                    let left = semibold.map_or(r[0], |st| (r[0] + r[2] - self.hotkey_width(st, a, view, s)).min(r[0]));
-                    (around([left, r[1], r[0] + r[2] - left, r[3]], 6.0 * s), Sig::new(7).f(hv).b(self.listening == Some(a)))
-                }
-                Hit::FileName => (around(*r, 6.0 * s), Sig::new(8).b(self.editing_name).b(hovered)),
-                _ => (around(*r, 6.0 * s), Sig::new(9).f(hv)),
-            };
-            let id = Self::live_of(*hit);
-            match out.iter_mut().find(|l| l.id == id) {
-                Some(l) => {
-                    l.area = cover(l.area, a);
-                    l.sig = Sig(l.sig).u(sig.0).0;
-                }
-                None => out.push(Live { id, area: a, sig: sig.0 }),
-            }
-        }
-
-        let mut a = [0; 4];
-        let mut sig = Sig::new(10);
-        for l in lines {
-            let (pad, px) = (3.0 * s, 11.5 * s);
-            let top = (l.y * s - pad).round();
-            let one = area((CARD_X * s).round(), top, (CARD_X * s).round() + ((W - 2.0 * CARD_X) * s).ceil(), top + (px * 1.9 + pad * 2.0).ceil());
-            a = if is_empty(a) { one } else { cover(a, one) };
-            sig = sig.u(l.msg.len() as u64).b(l.is_err).f(l.opacity).f(l.y);
-            for b in l.msg.bytes() {
-                sig = sig.u(b as u64);
-            }
-        }
-        out.push(Live { id: LiveId::Status, area: a, sig: sig.0 });
-        out
-    }
-
-    fn draw_rest(&mut self, pix: &mut Pixmap, view: &View, text: Option<&Text>, now: Instant, lines: &[Line]) -> Damage {
-        let s = self.scale();
-        let size = (pix.width(), pix.height());
-        let scrolls = self.scrolls(self.tab, view, text, now);
-        let fades = self.fades(view, text, now);
-        let mut scrolling: Vec<usize> = scrolls.iter().map(|c| c.row).chain(fades.iter().map(|c| c.row)).collect();
-        scrolling.sort_unstable();
-        let lives = self.lives(view, text, now, &scrolls, &fades, lines, size);
-        let fits = self.still.as_ref().is_some_and(|st| st.fits(self.tab, size, s, self.pal.dark, view, self.listening, &scrolling, text.is_some(), self.semibold.is_some()));
-        if !fits {
-            self.shown = None;
-            let kept = self.still.take().map(|st| st.pix).or_else(|| self.layers.take().map(|(a, _)| a)).filter(|p| (p.width(), p.height()) == size);
-            if let (Some(mut still), Some(bg)) = (kept.or_else(|| Pixmap::new(size.0, size.1)), self.bg.as_ref()) {
-                still.data_mut().copy_from_slice(bg.data());
-                self.draw_title(&mut still, text);
-                self.draw_still(&mut still, self.tab, view, text, &scrolling);
-                self.still = Some(Still {
-                    pix: still,
-                    tab: self.tab,
-                    scale: s,
-                    dark: self.pal.dark,
-                    view: view.clone(),
-                    listening: self.listening,
-                    scrolling: scrolling.clone(),
-                    text: text.is_some(),
-                    semibold: self.semibold.is_some(),
-                });
-            }
-        }
-        let repaint = self.repaint.replace(false);
-        let same = self.shown.as_ref().is_some_and(|old| old.len() == lives.len() && old.iter().zip(&lives).all(|(a, b)| a.id == b.id));
-        let Some(still) = self.still.as_ref() else {
-            if let Some(bg) = self.bg.as_ref() {
-                pix.data_mut().copy_from_slice(bg.data());
-            }
-            self.draw_title(pix, text);
-            self.draw_still(pix, self.tab, view, text, &scrolling);
-            for l in &lives {
-                self.draw_live(pix, l.id, view, text, now, &scrolls, &fades, lines);
-            }
-            self.shown = None;
-            self.layers = None;
-            return Damage::Whole;
-        };
-        let damage = if !fits || !same || repaint {
-            pix.data_mut().copy_from_slice(still.pix.data());
-            for l in &lives {
-                self.draw_live(pix, l.id, view, text, now, &scrolls, &fades, lines);
-            }
-            Damage::Whole
-        } else {
-            let old = self.shown.as_deref().unwrap_or(&[]);
-            let mut dirty: Option<[i32; 4]> = None;
-            for (new, was) in lives.iter().zip(old) {
-                if new.sig != was.sig || new.area != was.area {
-                    for a in [new.area, was.area] {
-                        if !is_empty(a) {
-                            dirty = Some(dirty.map_or(a, |d| cover(d, a)));
-                        }
-                    }
-                }
-            }
-            match dirty {
-                None => Damage::Nothing,
-                Some(mut d) => {
-                    loop {
-                        let before = d;
-                        for l in &lives {
-                            if meets(l.area, d) {
-                                d = cover(d, l.area);
-                            }
-                        }
-                        if d == before {
-                            break;
-                        }
-                    }
-                    restore(pix, &still.pix, d);
-                    for l in lives.iter().filter(|l| meets(l.area, d)) {
-                        self.draw_live(pix, l.id, view, text, now, &scrolls, &fades, lines);
-                    }
-                    Damage::Part(d)
-                }
-            }
-        };
-        self.shown = Some(lives);
-        self.layers = None;
-        damage
-    }
-
-    fn draw_switching(&mut self, pix: &mut Pixmap, view: &View, text: Option<&Text>, now: Instant, lines: &[Line]) -> bool {
-        let s = self.scale();
-        let id = Transform::identity();
-        self.still = None;
-        self.shown = None;
-        if let Some(bg) = self.bg.as_ref() {
-            pix.data_mut().copy_from_slice(bg.data());
-        }
-        self.draw_title(pix, text);
-        self.draw_tabs(pix, text, now);
-        self.draw_close(pix, now);
         let size = (pix.width(), pix.height());
         let size_ok = |l: &(Pixmap, Pixmap)| (l.0.width(), l.0.height()) == size;
         let layers = self.layers.take().filter(size_ok).or_else(|| Pixmap::new(size.0, size.1).zip(Pixmap::new(size.0, size.1)));
@@ -2487,319 +1916,159 @@ impl SettingsWindow {
         page_new.fill(Color::TRANSPARENT);
         self.draw_page(&mut page_new, self.tab, view, text, now);
         for from in (0..TABS.len()).filter(|k| *k != self.tab) {
-            let (opacity, rise) = self.pages.look(from, now);
+            let (opacity, rise) = self.page_look(from, now);
             if opacity > 0.0 {
                 page_old.fill(Color::TRANSPARENT);
                 self.draw_page(&mut page_old, from, view, text, now);
-                pix.draw_pixmap(0, (rise * s).round() as i32, page_old.as_ref(), &PixmapPaint { opacity, ..Default::default() }, id, None);
+                pix.draw_layer(0, (rise * s).round() as i32, &page_old, opacity);
             }
         }
-        let (fade_in, rise) = self.pages.look(self.tab, now);
-        pix.draw_pixmap(0, (rise * s).round() as i32, page_new.as_ref(), &PixmapPaint { opacity: fade_in, ..Default::default() }, id, None);
+        let (fade_in, rise) = self.page_look(self.tab, now);
+        pix.draw_layer(0, (rise * s).round() as i32, &page_new, fade_in);
         self.layers = Some((page_new, page_old));
-        if let Some(t) = text {
-            for l in lines {
-                self.draw_status(pix, t, &l.msg, l.is_err, l.opacity, l.y);
-            }
-        }
         true
     }
 
     fn status_lines(&mut self, text: Option<&Text>, now: Instant, animating: &mut bool) -> Vec<Line> {
         let mut lines = Vec::new();
-        let fresh = match (&self.message, &self.msg_seen) {
-            (Some((m, _)), Some((seen, _))) => m != seen,
-            _ => true,
-        };
+        let fresh = self.message.as_ref().zip(self.msg_seen.as_ref()).is_none_or(|((m, _), (s, _))| m != s);
         let shown = if fresh { self.msg_shown.take().filter(|_| animations_on()) } else { None };
-        retire_line(&mut self.msg_leaving, shown, now);
+        let swap_k = |at: Instant| now.saturating_duration_since(at).as_secs_f32() * 1000.0 / MSG_SWAP_MS;
+        self.msg_leaving.extend(shown.map(|line| (line, now)));
+        self.msg_leaving.retain(|(_, at)| swap_k(*at) < 1.0);
         if text.is_some() {
-            for (m, is_err, opacity, y, t0) in &self.msg_leaving {
-                let o = bezier(EASE_OUT, swap_k(*t0, now));
-                lines.push(Line { msg: m.clone(), is_err: *is_err, opacity: opacity * (1.0 - o), y: y + o * MSG_RISE });
+            for (line, at) in &self.msg_leaving {
+                let o = bezier(EASE_OUT, swap_k(*at));
+                lines.push(Line { opacity: line.opacity * (1.0 - o), y: line.y + o * MSG_RISE, ..line.clone() });
                 *animating = true;
             }
         }
-
         let hint = self.listening.is_some() || self.editing_name;
-        if hint {
-            self.hint_end = None;
-        } else if self.hint_end.is_none() {
-            self.hint_end = Some(now);
-        }
-        if let (Some((msg, is_err)), Some(_)) = (self.message.clone(), text) {
-            let since = match &self.msg_seen {
-                Some((m, t0)) if *m == msg => *t0,
-                _ => {
-                    self.msg_seen = Some((msg.clone(), now));
-                    self.msg_out_from = None;
-                    now
-                }
-            };
-            let age = now.saturating_duration_since(since).as_secs_f32() * 1000.0;
-            let k = if animations_on() { (age / MSG_MS).min(1.0) } else { 1.0 };
-            let e = bezier(EASE_PAGE, k);
-            let start = msg_fade_start(since, if is_err { MSG_HOLD_ERR_MS } else { MSG_HOLD_MS }, self.hint_end);
-            let out = if hint {
-                self.msg_out_from = None;
-                0.0
-            } else {
-                msg_out(start, now, &mut self.msg_out_from, animations_on())
-            };
-            if out >= 1.0 {
-                self.message = None;
-                self.msg_seen = None;
-                self.msg_shown = None;
-                self.msg_out_from = None;
-            } else {
-                let o = bezier(EASE_OUT, out);
-                let (opacity, y) = (e * (1.0 - o), CARD_Y + Self::row_count(self.tab) as f32 * ROW_H + 14.0 + (1.0 - e) * MSG_RISE + o * MSG_RISE);
-                lines.push(Line { msg: msg.clone(), is_err, opacity, y });
-                self.msg_shown = Some((msg, is_err, opacity, y));
-                *animating |= k < 1.0 || out > 0.0 || (!hint && now >= start);
-            }
-        } else {
+        self.hint_end = (!hint).then(|| self.hint_end.unwrap_or(now));
+        let Some((msg, is_err)) = self.message.clone().filter(|_| text.is_some()) else {
             self.msg_seen = None;
+            return lines;
+        };
+        let since = match &self.msg_seen {
+            Some((m, t0)) if *m == msg => *t0,
+            _ => {
+                self.msg_seen = Some((msg.clone(), now));
+                self.msg_out_from = None;
+                now
+            }
+        };
+        let age = now.saturating_duration_since(since).as_secs_f32() * 1000.0;
+        let k = if animations_on() { (age / MSG_MS).min(1.0) } else { 1.0 };
+        let e = bezier(EASE_PAGE, k);
+        let start = msg_fade_start(since, is_err, self.hint_end);
+        let out = if hint || now < start {
+            self.msg_out_from = None;
+            0.0
+        } else if !animations_on() {
+            1.0
+        } else {
+            let from = *self.msg_out_from.get_or_insert(now);
+            (now.saturating_duration_since(from).as_secs_f32() * 1000.0 / MSG_OUT_MS).min(1.0)
+        };
+        if out >= 1.0 {
+            (self.message, self.msg_seen, self.msg_shown, self.msg_out_from) = (None, None, None, None);
+        } else {
+            let o = bezier(EASE_OUT, out);
+            let y = CARD_Y + row_count(self.tab) as f32 * ROW_H + 14.0 + (1.0 - e + o) * MSG_RISE;
+            let line = Line { msg, is_err, opacity: e * (1.0 - o), y };
+            self.msg_shown = Some(line.clone());
+            lines.push(line);
+            *animating |= k < 1.0 || out > 0.0 || (!hint && now >= start);
         }
         lines
     }
 
-    pub(crate) fn present_opening(&mut self, t: f32) {
-        let Some(pix) = self.canvas.take() else {
-            return;
-        };
-        let frame = opening_frame(&pix, t, self.scale());
-        self.present(frame.as_ref().unwrap_or(&pix), Damage::Whole);
-        self.canvas = Some(pix);
-    }
-
-    pub(crate) fn present_closing(&mut self, t: f32) {
-        let Some(pix) = self.canvas.take() else {
-            return;
-        };
-        if let Some(frame) = closing_frame(&pix, self.bg.as_ref(), t, self.scale()) {
-            self.present(&frame, Damage::Whole);
-        }
-        self.canvas = Some(pix);
-    }
-
-    fn present(&mut self, pix: &Pixmap, damage: Damage) {
-        let hwnd = crate::hwnd_of(&self.window);
-        let exposed = || hwnd.is_some_and(window_exposed);
-        let sent = if exposed() { Damage::Whole } else { damage };
-        let (Some(w), Some(h)) = (NonZeroU32::new(pix.width()), NonZeroU32::new(pix.height())) else {
-            return;
-        };
-        let mut done = false;
-        if self.surface.resize(w, h).is_ok()
-            && let Ok(mut buf) = self.surface.buffer_mut()
-        {
-            let whole = [0, 0, pix.width() as i32, pix.height() as i32];
-            done = match sent {
-                Damage::Part(a) if buf.age() == 1 => {
-                    to_argb(&mut buf, pix, a);
-                    if exposed() {
-                        to_argb(&mut buf, pix, whole);
-                        buf.present().is_ok()
-                    } else {
-                        let rect = softbuffer::Rect {
-                            x: a[0] as u32,
-                            y: a[1] as u32,
-                            width: NonZeroU32::new((a[2] - a[0]) as u32).unwrap_or(NonZeroU32::MIN),
-                            height: NonZeroU32::new((a[3] - a[1]) as u32).unwrap_or(NonZeroU32::MIN),
-                        };
-                        buf.present_with_damage(&[rect]).is_ok()
-                    }
-                }
-                Damage::Nothing if buf.age() == 1 => {
-                    if exposed() {
-                        to_argb(&mut buf, pix, whole);
-                        buf.present().is_ok()
-                    } else {
-                        buf.present_with_damage(&[]).is_ok()
-                    }
-                }
-                _ => {
-                    to_argb(&mut buf, pix, whole);
-                    buf.present().is_ok()
-                }
-            };
-        }
-        if !done {
-            self.repaint.set(true);
-        }
-    }
-
-    pub(crate) fn note_exposed(&self) {
-        if crate::hwnd_of(&self.window).is_some_and(window_exposed) {
-            self.repaint.set(true);
-        }
-    }
-
     pub fn draw(&mut self, view: &View, text: Option<&Text>) {
-        if self.draw_opening() {
+        if self.base.draw_opening() {
             return;
         }
-        self.draw_at(view, text, Instant::now());
-    }
-
-    pub(crate) fn begin_opening(&mut self) {
-        self.finish_opening();
-        self.opening = Opening::begin(self.window.clone(), |t| self.present_opening(t));
-    }
-
-    pub(crate) fn finish_opening(&mut self) {
-        self.opening = None;
-        self.repaint.set(true);
-    }
-
-    fn draw_opening(&mut self) -> bool {
-        let Some(opening) = self.opening.take() else {
-            return false;
-        };
-        let size = self.window.inner_size();
-        if self.canvas.as_ref().is_none_or(|p| p.width() != size.width || p.height() != size.height) {
-            self.repaint.set(true);
-            return false;
-        }
-        if opening.step(|t| self.present_opening(t)) {
-            self.opening = Some(opening);
-        } else {
-            self.repaint.set(true);
-        }
-        true
-    }
-
-    fn draw_at(&mut self, view: &View, text: Option<&Text>, now: Instant) {
-        let size = self.window.inner_size();
+        let (now, size, s) = (Instant::now(), self.window.inner_size(), self.scale());
         if size.width == 0 || size.height == 0 {
             return;
         }
-        let s = self.scale();
         let mut animating = false;
         self.choose_enabled = view.auto_save;
-
-        if self.pal.dark != view.dark {
-            self.pal = Pal::new(view.dark);
-            self.bg = None;
-            set_dark_mode(&self.window, view.dark);
-        }
-        let pal = self.pal;
-        crate::theme::set_ui_dark(pal.dark);
-
-        if self.hover != self.hover_seen {
-            self.hover_fx.moved(self.hover_seen, self.hover, now);
-            self.hover_seen = self.hover;
-        }
-        animating |= self.hover_fx.step(now);
-
-        let states = [view.autostart, view.auto_save, view.remember_colors, view.nested, view.lossless, view.rec.dither && !view.rec.webp && !view.rec.mp4];
-        for (i, on) in states.into_iter().enumerate() {
-            let target = if on { 1.0 } else { 0.0 };
-            if !self.knobs_ready {
-                self.knobs[i] = Tween::at(target);
-            } else if self.knob_state[i] != on {
-                self.knobs[i].retarget(target, now, KNOB_MS, EASE_SPRING);
-            }
-            self.knob_state[i] = on;
-        }
+        self.base.prepare_paint(view.dark, (size.width, size.height));
+        animating |= self.hover_fx.update(self.hover, now);
         let r = &view.rec;
+        let states = [view.autostart, view.auto_save, view.remember_colors, view.nested, view.lossless, r.dither && !r.webp && !r.mp4, view.privacy.desktop, view.privacy.taskbar];
+        for (k, on) in self.knobs.iter_mut().zip(states) {
+            k.drive(self.knobs_ready, f32::from(u8::from(on)), now, KNOB_MS, EASE_SPRING);
+        }
+        let pos = |xs: &[u8], v, def| xs.iter().position(|x| *x == v).unwrap_or(def);
         let wants = [
-            (0, ThemeMode::ALL.iter().position(|m| *m == view.theme).unwrap_or(0)),
-            (1, view.format),
-            (3, if r.mp4 { 2 } else { r.webp as usize }),
-            (4, crate::recfmt::FPS.iter().position(|v| *v == r.fps).unwrap_or(2)),
-            (5, crate::recfmt::SCALE.iter().position(|v| *v == r.scale).unwrap_or(0)),
-            (6, r.quality.min(2) as usize),
-            (7, r.filter.min(3) as usize),
-            (8, r.pointer.min(2) as usize),
-            (9, crate::recfmt::MAX_SECS.iter().position(|v| *v == r.max_secs).unwrap_or(2)),
-            (10, crate::recfmt::COUNTDOWN.iter().position(|v| *v == r.countdown).unwrap_or(1)),
-            (11, view.shell_menu.min(2) as usize),
+            ThemeMode::ALL.iter().position(|m| *m == view.theme).unwrap_or(0),
+            view.format,
+            view.shell_menu.min(2) as usize,
+            if r.mp4 { 2 } else { r.webp as usize },
+            pos(&FPS, r.fps, 2),
+            pos(&SCALE, r.scale, 0),
+            r.quality.min(2) as usize,
+            r.filter.min(3) as usize,
+            r.pointer.min(2) as usize,
+            MAX_SECS.iter().position(|x| *x == r.max_secs).unwrap_or(2),
+            pos(&COUNTDOWN, r.countdown, 1),
+            usize::from(view.privacy.fill).min(3),
         ];
-        for (g, want) in wants {
-            if !self.knobs_ready {
-                self.segs[g] = Tween::at(want as f32);
-            } else if self.seg_target[g] != want {
-                self.segs[g].retarget(want as f32, now, PILL_MS, EASE_PILL);
-            }
-            self.seg_target[g] = want;
+        for (g, want) in wants.into_iter().enumerate() {
+            self.segs[g].drive(self.knobs_ready, want as f32, now, PILL_MS, EASE_PILL);
             animating |= !self.segs[g].done(now, PILL_MS);
         }
-        let last = (crate::config::QUALITY_STEPS.len() - 1) as f32;
+        let last = (QUALITY_STEPS.len() - 1) as f32;
         let want = if view.comp_enabled { view.compression.min(last as usize) as f32 } else { last };
-        let dragging = self.drag_quality && view.comp_enabled;
-        let pointer = dragging.then(|| self.quality_pos_from_x(self.cursor.0));
-        self.quality.frame(now, self.knobs_ready, want, pointer);
-        animating |= self.quality.moving(now);
-        let usable = view.comp_enabled;
-        if !self.knobs_ready {
-            self.quality_on = Tween::at(if usable { 1.0 } else { 0.0 });
-        } else if self.quality_usable != usable {
-            self.quality_on.retarget(if usable { 1.0 } else { 0.0 }, now, PILL_MS, EASE_OUT);
-        }
-        self.quality_usable = usable;
-        if usable {
+        let ptr = (self.drag_quality && view.comp_enabled).then(|| self.quality_pos_from_x(self.cursor.0));
+        self.quality.frame(now, self.knobs_ready, want, ptr);
+        animating |= !self.quality.pos.done(now, self.quality.ms);
+        self.quality_on.drive(self.knobs_ready, f32::from(u8::from(view.comp_enabled)), now, PILL_MS, EASE_OUT);
+        if view.comp_enabled {
             self.quality_step = view.compression.min(last as usize);
         }
         animating |= !self.quality_on.done(now, PILL_MS);
         self.knobs_ready = true;
-
         self.update_descs(view, text, now);
         animating |= self.desc_fx.active(now);
 
-        let stale = |p: &Option<Pixmap>| p.as_ref().is_none_or(|p| p.width() != size.width || p.height() != size.height);
-        if stale(&self.bg) {
-            self.bg = render_background(size.width, size.height, self.acrylic, &pal);
-        }
-        if stale(&self.canvas) {
-            self.canvas = Pixmap::new(size.width, size.height);
-            self.shown = None;
-        }
-        let icon_px = (16.0 * s).round() as u32;
-        if self.icon.as_ref().is_none_or(|(px, _)| *px != icon_px) {
-            self.icon = Some((icon_px, crate::icon::render(icon_px)));
-        }
-        if self.bg.is_none() {
-            return;
-        }
-        let Some(mut pix) = self.canvas.take() else {
-            return;
-        };
-
-        animating |= !self.pill.done(now, PILL_MS);
-        animating |= self.pages.moving(now);
-        animating |= self.knobs.iter().any(|k| !k.done(now, KNOB_MS));
+        ensure_pixmap(&mut self.canvas, size.width, size.height);
+        let Some(mut pix) = self.canvas.take().filter(|_| self.bg.is_some()) else { return };
+        animating |= !self.pill.done(now, PILL_MS) || self.pages.iter().any(|(f, r)| !f.done(now, PAGE_FADE_MS) || !r.done(now, PAGE_RISE_MS)) || self.knobs.iter().any(|k| !k.done(now, KNOB_MS));
         self.mq_gap.set(None);
         self.mq_next = None;
         let lines = self.status_lines(text, now, &mut animating);
-
-        let damage = if self.page_at_rest(now, s) {
-            self.draw_rest(&mut pix, view, text, now, &lines)
-        } else if self.draw_switching(&mut pix, view, text, now, &lines) {
-            Damage::Whole
-        } else {
+        self.base.paint_chrome(&mut pix, "Settings", (W, self.hv(&Hit::Close, now), 0.0), text);
+        self.draw_tabs(&mut pix, text, now);
+        let (fade_in, rise) = self.page_look(self.tab, now);
+        let at_rest = fade_in >= 1.0 && (rise * s).round() == 0.0 && !(0..TABS.len()).any(|k| k != self.tab && self.page_look(k, now).0 > 0.0);
+        let ok = if at_rest { self.layers = None; self.draw_page(&mut pix, self.tab, view, text, now); true } else { self.draw_switching(&mut pix, view, text, now) };
+        if !ok {
             self.canvas = Some(pix);
             return;
-        };
-        self.present(&pix, damage);
-        self.canvas = Some(pix);
+        }
+        if let Some(t) = text {
+            let (px, pad) = (11.5 * s, 3.0 * s);
+            let (lw, lh) = (((W - 2.0 * CARD_X) * s).ceil() as u32, (px * 1.9 + pad * 2.0).ceil() as u32);
+            for l in &lines {
+                let c = if l.is_err { self.pal.danger } else { self.pal.dim };
+                if let Some(mut layer) = Pixmap::new(lw, lh) {
+                    draw_line(t, &mut layer, &l.msg, CARD_PAD * s, pad, px, (CARD_W - 2.0 * CARD_PAD) * s, false, c);
+                    pix.draw_layer((CARD_X * s).round() as i32, (l.y * s - pad).round() as i32, &layer, l.opacity);
+                }
+            }
+        }
+        self.base.blit(&pix);
+        self.base.canvas = Some(pix);
         if animating {
             self.window.request_redraw();
         } else if let Some(rest) = self.mq_gap.get() {
-            let wait = ((rest * 1000.0) as u64).max(MQ_FRAME_MS);
-            self.mq_next = Some(Instant::now() + std::time::Duration::from_millis(wait));
-        }
-    }
-
-    fn draw_status(&self, pix: &mut Pixmap, t: &Text, msg: &str, is_err: bool, opacity: f32, y: f32) {
-        let (s, pal) = (self.scale(), &self.pal);
-        let c = if is_err { pal.danger } else { pal.dim };
-        let (px, pad) = (11.5 * s, 3.0 * s);
-        if let Some(mut layer) = Pixmap::new(((W - 2.0 * CARD_X) * s).ceil() as u32, (px * 1.9 + pad * 2.0).ceil() as u32) {
-            draw_line(t, &mut layer, msg, CARD_PAD * s, pad, px, (CARD_W - 2.0 * CARD_PAD) * s, false, c);
-            let paint = PixmapPaint { opacity, ..Default::default() };
-            pix.draw_pixmap((CARD_X * s).round() as i32, (y * s - pad).round() as i32, layer.as_ref(), &paint, Transform::identity(), None);
+            if rest > 0.0 {
+                self.mq_next = Some(Instant::now() + Duration::from_secs_f32(rest));
+            } else {
+                self.window.request_redraw();
+            }
         }
     }
 }

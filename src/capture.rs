@@ -1,5 +1,5 @@
-use anyhow::{Result, anyhow, bail};
-use std::ffi::c_void;
+use anyhow::{Context, Result, bail};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -45,52 +45,40 @@ impl Drop for Frame {
     }
 }
 
-pub fn capture_virtual_screen() -> Result<Frame> {
+pub(crate) fn virtual_screen() -> (i32, i32, i32, i32) {
+    let m = |k| unsafe { GetSystemMetrics(k) };
+    (m(SM_XVIRTUALSCREEN), m(SM_YVIRTUALSCREEN), m(SM_CXVIRTUALSCREEN), m(SM_CYVIRTUALSCREEN))
+}
+
+pub fn capture_virtual_screen(privacy: &crate::privacy::Settings, skip: Option<HWND>) -> Result<Frame> {
     unsafe {
-        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let (x, y, w, h) = virtual_screen();
         if w <= 0 || h <= 0 {
             bail!("virtual screen has no area");
         }
 
-        let screen = GetDC(None);
-        if screen.is_invalid() {
-            bail!("GetDC failed");
-        }
-        let mem = CreateCompatibleDC(Some(screen));
-        if mem.is_invalid() {
-            ReleaseDC(None, screen);
-            bail!("CreateCompatibleDC failed");
-        }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
-            ..Default::default()
+        let dc = crate::menu::ScreenDc::new().map_err(anyhow::Error::msg)?;
+        let (bitmap, bits) = crate::menu::make_dib(dc.mem, w, h).context("CreateDIBSection failed")?;
+        let old = SelectObject(dc.mem, HGDIOBJ(bitmap.0));
+        let mut blt = Ok(());
+        let mut blit = || {
+            blt = BitBlt(dc.mem, 0, 0, w, h, Some(dc.screen), x, y, SRCCOPY | CAPTUREBLT);
+            blt.is_ok()
         };
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let bitmap = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-
-        let result = (|| -> Result<Frame> {
-            let bitmap = bitmap.map_err(|e| anyhow!("CreateDIBSection: {e}"))?;
-            if bits.is_null() {
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                bail!("DIB section has no pixels");
+        match crate::privacy::Scanner::new(privacy) {
+            Some(mut scan) => {
+                scan.run(dc.mem, [x, y, w, h], skip, blit);
             }
-            let old = SelectObject(mem, HGDIOBJ(bitmap.0));
-            let blt = BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT);
-            let _ = GdiFlush();
-            SelectObject(mem, old);
-            if let Err(e) = blt {
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                bail!("BitBlt: {e}");
+            None => {
+                blit();
             }
-            Ok(Frame { x, y, w: w as u32, h: h as u32, bitmap, bits: bits as *const u8 })
-        })();
-
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-        result
+        }
+        let _ = GdiFlush();
+        SelectObject(dc.mem, old);
+        if let Err(e) = blt {
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            bail!("BitBlt: {e}");
+        }
+        Ok(Frame { x, y, w: w as u32, h: h as u32, bitmap, bits: bits as *const u8 })
     }
 }

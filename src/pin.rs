@@ -1,18 +1,11 @@
 use anyhow::Result;
 use std::{num::NonZeroU32, sync::Arc};
-use windows::Win32::{
-    Foundation::POINT,
-    UI::{
-        Input::KeyboardAndMouse::GetCapture,
-        WindowsAndMessaging::{GetCursorPos, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos},
-    },
-};
-use winit::{
-    dpi::{PhysicalPosition, PhysicalSize},
-    event_loop::ActiveEventLoop,
-    platform::windows::{WindowAttributesExtWindows, WindowExtWindows},
-    window::{CursorIcon, Window, WindowId, WindowLevel},
-};
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::{Input::KeyboardAndMouse::GetCapture, WindowsAndMessaging::*};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event_loop::ActiveEventLoop;
+use winit::platform::windows::{WindowAttributesExtWindows, WindowExtWindows};
+use winit::window::{CursorIcon, Window, WindowId, WindowLevel};
 
 const EDGE_PX: f32 = 7.0;
 
@@ -49,62 +42,8 @@ fn window_size(w: u32, h: u32, zoom: f32) -> (u32, u32) {
     (((w as f32 * zoom).round() as u32).max(MIN_SIDE), ((h as f32 * zoom).round() as u32).max(MIN_SIDE))
 }
 
-fn drawn_size(iw: usize, ih: usize, zoom: f32, dw: usize, dh: usize) -> (usize, usize) {
-    let side = |i: usize, d: usize| {
-        let t = ((i as f32 * zoom).round() as usize).max(1);
-        if d == MIN_SIDE as usize && t < d { t } else { d }
-    };
-    (side(iw, dw), side(ih, dh))
-}
-
-fn start_geometry(w: u32, h: u32, place: Place, work_of: impl FnOnce(i32, i32) -> [i32; 4]) -> (f32, (i32, i32)) {
-    match place {
-        Place::At(x, y) => (max_zoom(w, h).clamp(0.1, 1.0), (x, y)),
-        Place::Around(cx, cy) => {
-            let work = work_of(cx, cy);
-            let (aw, ah) = ((work[2] - work[0]).max(1) as f32, (work[3] - work[1]).max(1) as f32);
-            let fit = (0.95 * aw / w as f32).min(0.95 * ah / h as f32);
-            let zoom = fit.min(1.0).min(max_zoom(w, h)).max(0.1);
-            let (ww, wh) = window_size(w, h, zoom);
-            let x = (cx - ww as i32 / 2).clamp(work[0], (work[2] - ww as i32).max(work[0]));
-            let y = (cy - wh as i32 / 2).clamp(work[1], (work[3] - wh as i32).max(work[1]));
-            (zoom, (x, y))
-        }
-    }
-}
-
-fn edge_dir(p: (f32, f32), size: (f32, f32), e: f32) -> Option<(i8, i8)> {
-    let axis = |v: f32, len: f32| {
-        let e = e.min(len / 4.0);
-        if v < e {
-            -1
-        } else if v >= len - e {
-            1
-        } else {
-            0
-        }
-    };
-    let dir = (axis(p.0, size.0), axis(p.1, size.1));
-    (dir != (0, 0)).then_some(dir)
-}
-
-fn grab_zoom(g: Grab, p: (i32, i32), iw: u32, ih: u32) -> f32 {
-    let along = |v: i32, anchor: i32, dir: i8, len: u32| ((v - anchor) * dir as i32).max(0) as f32 / len.max(1) as f32;
-    along(p.0, g.anchor.0, g.dir.0, iw).max(along(p.1, g.anchor.1, g.dir.1, ih))
-}
-
 const CHECKER: [u32; 2] = [255, 204];
 const FILL: u32 = 0x303030;
-
-fn shade(p: &[u8], x: usize, y: usize) -> u32 {
-    let (r, g, b, a) = (p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32);
-    if a == 255 {
-        return r << 16 | g << 8 | b;
-    }
-    let back = CHECKER[(x / 8 + y / 8) & 1];
-    let mix = |c: u32| (c * a + back * (255 - a) + 127) / 255;
-    mix(r) << 16 | mix(g) << 8 | mix(b)
-}
 
 pub enum Place {
     At(i32, i32),
@@ -160,18 +99,22 @@ pub struct Pin {
     painted: Option<(u32, u32)>,
 }
 
-fn repaint_needed(painted: Option<(u32, u32)>, size: (u32, u32)) -> bool {
-    painted != Some(size)
-}
-
 impl Pin {
     pub fn new(el: &ActiveEventLoop, p: PendingPin) -> Result<Self> {
         if !valid_image(&p.rgba, p.w, p.h) {
             anyhow::bail!("unusable image ({} x {}, {} bytes)", p.w, p.h, p.rgba.len());
         }
-        let (zoom, at) = start_geometry(p.w, p.h, p.place, |x, y| crate::menu::work_area(POINT { x, y }));
-        let size = window_size(p.w, p.h, zoom);
-        let size = PhysicalSize::new(size.0, size.1);
+        let (zoom, at) = match p.place {
+            Place::At(x, y) => (max_zoom(p.w, p.h).clamp(0.1, 1.0), (x, y)),
+            Place::Around(cx, cy) => {
+                let work = crate::menu::work_area(POINT { x: cx, y: cy });
+                let (aw, ah) = ((work[2] - work[0]).max(1) as f32, (work[3] - work[1]).max(1) as f32);
+                let zoom = (0.95 * aw / p.w as f32).min(0.95 * ah / p.h as f32).min(1.0).min(max_zoom(p.w, p.h)).max(0.1);
+                let (ww, wh) = window_size(p.w, p.h, zoom);
+                (zoom, ((cx - ww as i32 / 2).clamp(work[0], (work[2] - ww as i32).max(work[0])), (cy - wh as i32 / 2).clamp(work[1], (work[3] - wh as i32).max(work[1]))))
+            }
+        };
+        let (w, h) = window_size(p.w, p.h, zoom);
         let window = Arc::new(
             el.create_window(
                 Window::default_attributes()
@@ -181,13 +124,12 @@ impl Pin {
                     .with_resizable(false)
                     .with_skip_taskbar(true)
                     .with_window_level(WindowLevel::AlwaysOnTop)
-                    .with_inner_size(size)
+                    .with_inner_size(PhysicalSize::new(w, h))
                     .with_position(PhysicalPosition::new(at.0, at.1))
                     .with_visible(false),
             )?,
         );
-        crate::disable_window_transitions(&window);
-        crate::settings::square_corners(&window);
+        crate::settings::prepare_pin_window(&window);
         let context = softbuffer::Context::new(window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
         let surface = softbuffer::Surface::new(&context, window.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut pin = Self {
@@ -228,10 +170,6 @@ impl Pin {
         (self.iw, self.ih, &self.img)
     }
 
-    pub fn size_label(&self) -> String {
-        format!("{} × {}", self.iw, self.ih)
-    }
-
     pub fn draw(&mut self) {
         self.painted = None;
         let size = self.window.inner_size();
@@ -249,7 +187,11 @@ impl Pin {
         if iw == 0 || ih == 0 || self.img.len() < iw * ih * 4 {
             return;
         }
-        let (tw, th) = drawn_size(iw, ih, self.zoom, dw, dh);
+        let side = |i: usize, d: usize| {
+            let t = ((i as f32 * self.zoom).round() as usize).max(1);
+            if d == MIN_SIDE as usize && t < d { t } else { d }
+        };
+        let (tw, th) = (side(iw, dw), side(ih, dh));
         self.lut.clear();
         self.lut.extend((0..tw).map(|x| (((x as f32 + 0.5) * iw as f32 / tw as f32) as usize).min(iw - 1) as u32));
         for y in 0..dh {
@@ -261,7 +203,15 @@ impl Pin {
             let sy = (((y as f32 + 0.5) * ih as f32 / th as f32) as usize).min(ih - 1);
             let src = &self.img[sy * iw * 4..(sy + 1) * iw * 4];
             for (x, (d, &sx)) in dst.iter_mut().zip(&self.lut).enumerate() {
-                *d = shade(&src[sx as usize * 4..sx as usize * 4 + 4], x, y);
+                let p = &src[sx as usize * 4..sx as usize * 4 + 4];
+                let (r, g, b, a) = (p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32);
+                *d = if a == 255 {
+                    r << 16 | g << 8 | b
+                } else {
+                    let back = CHECKER[(x / 8 + y / 8) & 1];
+                    let mix = |c: u32| (c * a + back * (255 - a) + 127) / 255;
+                    mix(r) << 16 | mix(g) << 8 | mix(b)
+                };
             }
             dst[tw..].fill(FILL);
         }
@@ -272,7 +222,7 @@ impl Pin {
 
     pub fn resized(&mut self) {
         let size = self.window.inner_size();
-        if repaint_needed(self.painted, (size.width, size.height)) {
+        if self.painted != Some((size.width, size.height)) {
             self.draw();
         }
     }
@@ -307,7 +257,10 @@ impl Pin {
 
     pub fn edge_at(&self, p: (f32, f32)) -> Option<(i8, i8)> {
         let size = self.window.inner_size();
-        edge_dir(p, (size.width as f32, size.height as f32), EDGE_PX * self.window.scale_factor() as f32)
+        let e = EDGE_PX * self.window.scale_factor() as f32;
+        let axis = |v: f32, len: f32| if v < e.min(len / 4.0) { -1 } else if v >= len - e.min(len / 4.0) { 1 } else { 0 };
+        let dir = (axis(p.0, size.width as f32), axis(p.1, size.height as f32));
+        (dir != (0, 0)).then_some(dir)
     }
 
     pub fn update_cursor(&mut self) {
@@ -350,7 +303,8 @@ impl Pin {
         if unsafe { GetCursorPos(&mut p) }.is_err() {
             return;
         }
-        let zoom = self.clamp_zoom(grab_zoom(g, (p.x, p.y), self.iw, self.ih));
+        let along = |v: i32, anchor: i32, dir: i8, len: u32| ((v - anchor) * dir as i32).max(0) as f32 / len.max(1) as f32;
+        let zoom = self.clamp_zoom(along(p.x, g.anchor.0, g.dir.0, self.iw).max(along(p.y, g.anchor.1, g.dir.1, self.ih)));
         if (zoom - self.zoom).abs() < 1e-4 {
             return;
         }
@@ -409,13 +363,8 @@ impl Pin {
     }
 
     pub fn flip_h(&mut self) {
-        let w = self.iw as usize;
-        for row in self.img.chunks_exact_mut(w * 4) {
-            for x in 0..w / 2 {
-                for k in 0..4 {
-                    row.swap(x * 4 + k, (w - 1 - x) * 4 + k);
-                }
-            }
+        for row in self.img.chunks_exact_mut(self.iw as usize * 4) {
+            row.as_chunks_mut::<4>().0.reverse();
         }
         self.window.request_redraw();
     }
@@ -483,23 +432,15 @@ impl Pin {
     }
 
     fn refresh_ex_style(&self) {
-        use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongPtrW, WS_EX_LAYERED, WS_EX_TRANSPARENT};
         let Some(hwnd) = crate::hwnd_of(&self.window) else {
             return;
         };
         let layered = self.click_through || self.opacity < 100;
+        let flip = |s: &mut isize, flag: WINDOW_EX_STYLE, on| if on { *s |= flag.0 as isize } else { *s &= !(flag.0 as isize) };
         unsafe {
             let mut style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            if layered {
-                style |= WS_EX_LAYERED.0 as isize;
-            } else {
-                style &= !(WS_EX_LAYERED.0 as isize);
-            }
-            if self.click_through {
-                style |= WS_EX_TRANSPARENT.0 as isize;
-            } else {
-                style &= !(WS_EX_TRANSPARENT.0 as isize);
-            }
+            flip(&mut style, WS_EX_LAYERED, layered);
+            flip(&mut style, WS_EX_TRANSPARENT, self.click_through);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
             if layered {
                 let pct = if self.click_through { self.opacity.min(80) } else { self.opacity };

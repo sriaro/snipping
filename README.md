@@ -23,7 +23,8 @@ Snipping is a fast screenshot and screen-recording tool for Windows.
 - **Annotate**: rectangle, ellipse, arrow, pen, highlighter, mosaic, text, numbered markers, eraser, undo and redo.
 - **Save**: PNG, JPEG or WebP (lossless WebP too).
 - **Pin**: keep an image on top of other windows; zoom, rotate, flip, change opacity, copy or save the pinned image.
-- **Record**: record a region as GIF, animated WebP or MP4 (H.264, using the graphics card when available). Set the frame rate, size, quality, mouse pointer, countdown and maximum length on the recorder bar or in Settings.
+- **Record**: record a region as GIF, animated WebP or MP4 (H.264). Set the frame rate, size, quality, mouse pointer, countdown and maximum length on the recorder bar or in Settings.
+- **Privacy**: cover the desktop, the taskbar or chosen apps with a solid colour in captures and recordings, set in Settings > Privacy.
 - **Convert**: convert many images at once. Reads PNG, JPEG, WebP, AVIF, JPEG XL, GIF, TIFF, BMP, ICO, HEIC/HEIF, JPEG 2000, PSD, SVG and camera RAW. Writes PNG, JPEG, WebP, GIF and ICO, including animated GIF and WebP. Keeps 16-bit and HDR detail in PNG and wide-gamut colour profiles in PNG, JPEG and WebP.
 - **Explorer menu**: right-click pictures to convert, or the background of a folder to capture or record the screen.
 - **Look**: dark, light or follow Windows.
