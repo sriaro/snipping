@@ -187,7 +187,7 @@ pub(crate) fn webp_pixels(rgba: &[u8]) -> Result<(Cow<'_, [u8]>, zenwebp::PixelL
 }
 
 fn check_buffer(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
-    if w == 0 || h == 0 || rgba.len() as u64 != w as u64 * h as u64 * 4 {
+    if w == 0 || h == 0 || rgba.len() as u128 != w as u128 * h as u128 * 4 {
         bail!("not a {w} x {h} RGBA image");
     }
     if w as u64 * h as u64 > MAX_DECODE_PIXELS {

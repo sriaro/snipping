@@ -1,4 +1,4 @@
-use crate::convert::{Kind, Params, write_atomic};
+use crate::convert::{Kind, Params, PngLevel, write_atomic};
 use crate::par::lock;
 use crate::theme::ThemeMode;
 use crate::wide;
@@ -643,7 +643,7 @@ impl Config {
     }
 
     pub fn output_params(&self) -> Params {
-        let mut p = Params::new(self.format);
+        let mut p = Params { png_level: PngLevel::Default, ..Params::new(self.format) };
         match self.effective_compression() {
             LOSSLESS if self.format.has_lossless_switch() => p.lossless = true,
             CUSTOM if self.format.has_quality() => p.quality = self.quality,

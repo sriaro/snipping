@@ -276,7 +276,7 @@ impl App {
                     let kind = path.extension().and_then(|e| e.to_str()).and_then(Kind::from_extension).unwrap_or(TYPES[picked].0);
                     let changed = crate::append_missing_extension(&mut path, kind.ext());
                     let target = crate::SaveTarget::File { path, overwrite: overwrite && !changed };
-                    let mut params = convert::Params { lossless: kind == Kind::Webp, animation: kind == Kind::Gif, ..convert::Params::new(kind) };
+                    let mut params = convert::Params { lossless: kind == Kind::Webp, animation: kind == Kind::Gif, png_level: convert::PngLevel::Default, ..convert::Params::new(kind) };
                     if kind == Kind::Jpeg {
                         params.quality = 92;
                     }
