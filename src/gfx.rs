@@ -607,7 +607,7 @@ impl Gfx {
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
-        if w == 0 || h == 0 || (w == self.config.width && h == self.config.height) {
+        if w == 0 || h == 0 || w > self.max_dim || h > self.max_dim || (w == self.config.width && h == self.config.height) {
             return;
         }
         self.config.width = w;

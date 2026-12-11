@@ -50,6 +50,16 @@ pub(crate) fn virtual_screen() -> (i32, i32, i32, i32) {
     (m(SM_XVIRTUALSCREEN), m(SM_YVIRTUALSCREEN), m(SM_CXVIRTUALSCREEN), m(SM_CYVIRTUALSCREEN))
 }
 
+pub(crate) fn copy_bitmap(dst: HDC, src: HDC, [x, y, w, h]: [i32; 4]) -> Result<()> {
+    unsafe {
+        BitBlt(dst, 0, 0, w, h, Some(src), x, y, SRCCOPY | CAPTUREBLT).context("BitBlt failed")?;
+        if !GdiFlush().as_bool() {
+            bail!("couldn't finish copying the bitmap");
+        }
+    }
+    Ok(())
+}
+
 pub fn capture_virtual_screen(privacy: &crate::privacy::Settings, skip: Option<HWND>) -> Result<Frame> {
     unsafe {
         let (x, y, w, h) = virtual_screen();
@@ -59,26 +69,26 @@ pub fn capture_virtual_screen(privacy: &crate::privacy::Settings, skip: Option<H
 
         let dc = crate::menu::ScreenDc::new().map_err(anyhow::Error::msg)?;
         let (bitmap, bits) = crate::menu::make_dib(dc.mem, w, h).context("CreateDIBSection failed")?;
+        let frame = Frame { x, y, w: w as u32, h: h as u32, bitmap, bits: bits as *const u8 };
         let old = SelectObject(dc.mem, HGDIOBJ(bitmap.0));
-        let mut blt = Ok(());
+        if old.is_invalid() {
+            bail!("couldn't select the capture bitmap");
+        }
+        let area = [x, y, w, h];
+        let mut copy = Ok(());
         let mut blit = || {
-            blt = BitBlt(dc.mem, 0, 0, w, h, Some(dc.screen), x, y, SRCCOPY | CAPTUREBLT);
-            blt.is_ok()
+            copy = copy_bitmap(dc.mem, dc.screen, area);
+            copy.is_ok()
         };
-        match crate::privacy::Scanner::new(privacy) {
-            Some(mut scan) => {
-                scan.run(dc.mem, [x, y, w, h], skip, blit);
-            }
-            None => {
-                blit();
-            }
-        }
-        let _ = GdiFlush();
+        let copied = match crate::privacy::Scanner::new(privacy) {
+            Some(mut scan) => scan.run(dc.mem, area, skip, blit).is_some(),
+            None => blit(),
+        };
         SelectObject(dc.mem, old);
-        if let Err(e) = blt {
-            let _ = DeleteObject(HGDIOBJ(bitmap.0));
-            bail!("BitBlt: {e}");
+        copy?;
+        if !copied {
+            bail!("couldn't finish drawing the captured frame");
         }
-        Ok(Frame { x, y, w: w as u32, h: h as u32, bitmap, bits: bits as *const u8 })
+        Ok(frame)
     }
 }

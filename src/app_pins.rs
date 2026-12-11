@@ -11,18 +11,20 @@ use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey};
-use winit::window::WindowId;
+use winit::platform::windows::WindowExtWindows;
+use winit::raw_window_handle::RawWindowHandle;
+use winit::window::{Window, WindowId};
 
 const CF_DIBV5: u32 = 17;
 const MAX_CLIPBOARD_BYTES: usize = 4 * 64 * 1024 * 1024 + 4096;
 const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 
-fn open_clipboard(tries: u32, wait_ms: u64) -> bool {
+fn open_clipboard(owner: Option<HWND>, tries: u32, wait_ms: u64) -> bool {
     (0..tries).any(|i| {
         if i > 0 {
             std::thread::sleep(std::time::Duration::from_millis(wait_ms));
         }
-        unsafe { OpenClipboard(None) }.is_ok()
+        unsafe { OpenClipboard(owner) }.is_ok()
     })
 }
 
@@ -70,11 +72,16 @@ fn flip_bgra_rgba(src: &[u8], dst: &mut [u8], w: usize, h: usize, bottom_up: boo
     }
 }
 
-pub(crate) fn put_picture_on_clipboard(w: u32, h: u32, rgba: &[u8]) -> Result<(), &'static str> {
+pub(crate) fn put_picture_on_clipboard(window: Option<&Window>, w: u32, h: u32, rgba: &[u8]) -> Result<(), &'static str> {
     use image::{ExtendedColorType, ImageEncoder, codecs::png::{CompressionType, FilterType, PngEncoder}};
     if !valid_image(rgba, w, h) {
         return Err("the picture is not usable");
     }
+    let raw = window.and_then(|w| unsafe { w.window_handle_any_thread() }.ok());
+    let Some(RawWindowHandle::Win32(owner)) = raw.map(|h| h.as_raw()) else {
+        return Err("the clipboard owner window is unavailable");
+    };
+    let owner = HWND(owner.hwnd.get() as *mut c_void);
     const HEADER: usize = 124;
     let row = w as usize * 4;
     let dib = convert::pixel_buffer(HEADER + row * h as usize, 0u8)
@@ -94,7 +101,7 @@ pub(crate) fn put_picture_on_clipboard(w: u32, h: u32, rgba: &[u8]) -> Result<()
         .ok()
         .and_then(|()| Global::holding(&png_bytes));
     let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-    if !open_clipboard(10, 20) {
+    if !open_clipboard(Some(owner), 10, 20) {
         return Err("the clipboard is in use by another program");
     }
     let placed = unsafe { EmptyClipboard() }.is_ok() && dib.hand_over(CF_DIBV5);
@@ -125,7 +132,7 @@ pub(crate) fn clipboard_image() -> Option<(Vec<u8>, u32, u32)> {
     use image::codecs::bmp::BmpDecoder;
     use std::io::Cursor;
     let (is_png, data) = unsafe {
-        if !open_clipboard(6, 5) {
+        if !open_clipboard(None, 6, 5) {
             return None;
         }
         let png = RegisterClipboardFormatW(w!("PNG"));
@@ -311,8 +318,9 @@ impl App {
     fn copy_pin(&self, index: usize) {
         let (w, h, px) = self.pins[index].image();
         let px = px.to_vec();
+        let owner = self.pins[index].window.clone();
         std::thread::spawn(move || {
-            if put_picture_on_clipboard(w, h, &px).is_err() {
+            if put_picture_on_clipboard(Some(&owner), w, h, &px).is_err() {
                 beep();
             }
         });

@@ -15,9 +15,9 @@ use std::os::windows::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering::Relaxed}};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tray_icon::menu::MenuId;
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -86,6 +86,10 @@ pub(crate) fn requests_dir() -> PathBuf {
 }
 
 pub(crate) fn queue_request(dir: &Path, body: &str) -> IoResult<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if body.len() as u64 > MAX_REQUEST_BYTES || body.lines().take(MAX_FILES + 1).count() > MAX_FILES {
+        return Err(Error::new(ErrorKind::InvalidInput, "the request is too large"));
+    }
     let bad = || Error::new(ErrorKind::InvalidInput, "request directory is not a regular folder");
     if fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink() || !m.is_dir()) {
         return Err(bad());
@@ -94,8 +98,16 @@ pub(crate) fn queue_request(dir: &Path, body: &str) -> IoResult<()> {
     if !is_regular_dir(dir) {
         return Err(bad());
     }
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    write_atomic(&dir.join(format!("{}-{nanos}.txt", process::id())), body.as_bytes())
+    let name = || dir.join(format!("{}-{}.txt", process::id(), NEXT.fetch_add(1, Relaxed)));
+    let mut path = name();
+    let part = write_part(&path, body.as_bytes(), None)?;
+    let result = loop {
+        match rename_new(&part, &path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => path = name(),
+            result => break result,
+        }
+    };
+    clean_part_on_error(&part, result)
 }
 
 const WIDE_REQUEST: &str = "--utf16=";
@@ -145,13 +157,16 @@ pub(crate) fn reveal_in_explorer(path: &Path) {
     let _ = Command::new(windows_dir().join("explorer.exe")).raw_arg(OsString::from_wide(&arg)).spawn();
 }
 
-fn take_requests(dir: &Path) -> Vec<String> {
+const REQUEST_RETRY: Duration = Duration::from_millis(250);
+
+fn take_requests(dir: &Path) -> (Vec<String>, Option<Duration>) {
     let mut lines = Vec::new();
     let commands = ["--settings", "--record", "--capture"];
     let mut asked = [false; 3];
     let mut bytes = 0;
+    let mut retry = None;
     if !is_regular_dir(dir) {
-        return lines;
+        return (lines, retry);
     }
     let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
     let fresh = |m: fs::Metadata| m.len() <= MAX_REQUEST_BYTES && !m.modified().is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(120)));
@@ -161,24 +176,45 @@ fn take_requests(dir: &Path) -> Vec<String> {
         if !valid || !e.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
+        let Ok(meta) = e.metadata() else { continue };
+        if !fresh(meta) {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
         let mut buf = Vec::new();
-        let read = e.metadata().is_ok_and(fresh)
-            && File::open(&path).is_ok_and(|f| f.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut buf).is_ok())
-            && buf.len() as u64 <= MAX_REQUEST_BYTES;
-        if read && let Ok(text) = String::from_utf8(buf) {
-            for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                if let Some(i) = commands.iter().position(|c| *c == line) {
-                    asked[i] = true;
-                } else if lines.len() < MAX_FILES && line.len() <= MAX_REQUEST_BYTES as usize - bytes {
-                    bytes += line.len();
-                    lines.push(line.to_string());
-                }
+        if let Err(err) = File::open(&path).and_then(|f| f.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut buf)) {
+            if err.kind() != ErrorKind::NotFound {
+                retry = Some(REQUEST_RETRY);
+            }
+            continue;
+        }
+        let Some(text) = String::from_utf8(buf).ok().filter(|s| s.len() as u64 <= MAX_REQUEST_BYTES) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let incoming = text.lines().filter(|l| !l.trim().is_empty());
+        let count = incoming.clone().filter(|l| !commands.contains(l)).take(MAX_FILES).count();
+        if count > 0 && !lines.is_empty() && (lines.len() + count > MAX_FILES || bytes + text.len() > MAX_REQUEST_BYTES as usize) {
+            retry = Some(Duration::ZERO);
+            break;
+        }
+        if let Err(err) = fs::remove_file(&path) {
+            if err.kind() != ErrorKind::NotFound {
+                retry = Some(REQUEST_RETRY);
+            }
+            continue;
+        }
+        for line in incoming {
+            if let Some(i) = commands.iter().position(|c| *c == line) {
+                asked[i] = true;
+            } else if lines.len() < MAX_FILES && line.len() <= MAX_REQUEST_BYTES as usize - bytes {
+                bytes += line.len();
+                lines.push(line.to_string());
             }
         }
-        let _ = fs::remove_file(&path);
     }
     lines.extend(commands.into_iter().zip(asked).filter(|(_, on)| *on).map(|(c, _)| c.to_string()));
-    lines
+    (lines, retry)
 }
 
 pub(crate) fn running(batches: &[Arc<Progress>]) -> u32 {
@@ -229,7 +265,9 @@ impl App {
         let mut files: Vec<PathBuf> = Vec::new();
         let mut settings = false;
         let (mut record, mut capture) = (false, false);
-        for line in take_requests(&requests_dir()) {
+        let (lines, retry) = take_requests(&requests_dir());
+        self.request_retry = retry.map(|delay| Instant::now() + delay);
+        for line in lines {
             match line.as_str() {
                 "--settings" => settings = true,
                 "--record" => record = true,

@@ -1640,21 +1640,21 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 
 pub fn output_name(out: &Output, src: &Source, n: usize, w: u32, h: u32, ext: &str) -> String {
     use std::fmt::Write as _;
-    let base = match out.template.as_str() {
-        "{name}" => Cow::Owned(src.stem()),
-        template if template.contains("{name}") => Cow::Owned(template.replace("{name}", &src.stem())),
-        template => Cow::Borrowed(template),
-    };
-    let expanded = if base.contains('{') {
-        let mut text = String::with_capacity(base.len());
+    let template = &out.template;
+    let expanded = if template == "{name}" {
+        src.stem()
+    } else if template.contains('{') {
+        let mut text = String::with_capacity(template.len());
         let mut stamp = None;
-        for part in base.split_inclusive('}') {
+        let mut stem = None;
+        for part in template.split_inclusive('}') {
             let Some((prefix, field)) = part.rsplit_once('{') else {
                 text.push_str(part);
                 continue;
             };
             text.push_str(prefix);
             match field {
+                "name}" => text.push_str(stem.get_or_insert_with(|| src.stem())),
                 "n}" => { let _ = write!(text, "{n}"); }
                 "w}" => { let _ = write!(text, "{w}"); }
                 "h}" => { let _ = write!(text, "{h}"); }
@@ -1674,7 +1674,7 @@ pub fn output_name(out: &Output, src: &Source, n: usize, w: u32, h: u32, ext: &s
         }
         text
     } else {
-        base.into_owned()
+        template.clone()
     };
     let mut name = safe_name(expanded);
     name.push('.');

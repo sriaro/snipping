@@ -86,7 +86,7 @@ fn paths_of(items: Option<&IShellItemArray>) -> Vec<PathBuf> {
             if out.len() >= crate::convert_ui::MAX_FILES {
                 break;
             }
-            let got = items.GetItemAt(i).ok().and_then(|item| fs_path(&item)).filter(|p| p.to_str().is_some());
+            let got = items.GetItemAt(i).ok().and_then(|item| fs_path(&item));
             out.extend(got);
         }
     }

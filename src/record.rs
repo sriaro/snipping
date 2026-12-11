@@ -1,6 +1,7 @@
 pub use crate::recfmt::Settings;
 use crate::convert::{Folders, PartFile, copy_atomic, rename_new, rename_unique, same_file};
 use crate::mp4::{discard_first, recover, remove_stage};
+use crate::privacy::Coverage;
 use crate::anim::le24;
 use crate::menu::{ScreenDc, make_dib};
 use crate::settings::{PixExt, paint};
@@ -25,7 +26,7 @@ const QUEUED_PICTURES: usize = 4;
 const CLICK_MS: u128 = 350;
 const BORDER_MARGIN: i32 = 5;
 
-type Picture = (Instant, Vec<u8>);
+type Picture = (Instant, Vec<u8>, Coverage);
 
 pub struct Recorder {
     stop: Arc<AtomicBool>,
@@ -42,9 +43,8 @@ impl Recorder {
     }
 
     pub fn set_privacy(&self, settings: crate::privacy::Settings) {
-        if let Ok(mut slot) = self.privacy.1.lock()
-            && *slot != settings
-        {
+        let mut slot = crate::par::lock(&self.privacy.1);
+        if *slot != settings {
             *slot = settings;
             self.privacy.0.fetch_add(1, Release);
         }
@@ -101,7 +101,7 @@ pub fn start(area: [i32; 4], settings: Settings, privacy: crate::privacy::Settin
     let grabber = std::thread::Builder::new().name("snipping-rec-grab".into()).spawn(move || {
         std::thread::sleep(Duration::from_millis(150));
         let mut priv_gen = grab_privacy.0.load(Acquire);
-        let init_privacy = grab_privacy.1.lock().map(|g| g.clone()).unwrap_or_default();
+        let init_privacy = crate::par::lock(&grab_privacy.1).clone();
         let mut grab = match Grabber::new(area, settings.pointer, &init_privacy) {
             Ok(g) => g,
             Err(e) => {
@@ -130,14 +130,13 @@ pub fn start(area: [i32; 4], settings: Settings, privacy: crate::privacy::Settin
             }
             let g = grab_privacy.0.load(Acquire);
             if g != priv_gen {
+                grab.set_privacy(&crate::par::lock(&grab_privacy.1));
                 priv_gen = g;
-                if let Ok(s) = grab_privacy.1.lock() {
-                    grab.set_privacy(&s);
-                }
             }
             tried = true;
             if queued.load(SeqCst) < QUEUED_PICTURES
-                && let Some(px) = grab.grab()
+                && let Some((px, coverage)) = grab.grab()
+                && grab_privacy.0.load(Acquire) == priv_gen
             {
                 taken = true;
                 let at = Instant::now().checked_sub(cut).unwrap_or(begin);
@@ -149,7 +148,7 @@ pub fn start(area: [i32; 4], settings: Settings, privacy: crate::privacy::Settin
                     }
                     _ => px.to_vec(),
                 };
-                match tx.try_send((at, buf)) {
+                match tx.try_send((at, buf, coverage)) {
                     Ok(()) => {}
                     Err(mpsc::TrySendError::Disconnected(_)) => break,
                     Err(mpsc::TrySendError::Full(_)) => {
@@ -216,10 +215,10 @@ fn run_encoder(
 ) -> RecordingOutcome {
     let mut failure = None;
     let (mut pictures, mut kept) = (false, false);
-    while let Ok((at, mut bgra)) = rx.recv() {
+    while let Ok((at, mut bgra, coverage)) = rx.recv() {
         let _ = queued.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         pictures = true;
-        let flow = pipeline.frame(at, &mut bgra);
+        let flow = pipeline.frame(at, &mut bgra, coverage);
         let _ = back.try_send(bgra);
         match flow {
             Ok(crate::recfmt::Flow::Continue) => kept = true,
@@ -800,6 +799,10 @@ impl Grabber {
         let dc = ScreenDc::new().map_err(anyhow::Error::msg)?;
         let (bmp, bits) = make_dib(dc.mem, area[2], area[3]).ok_or_else(|| anyhow!("CreateDIBSection failed"))?;
         let old = unsafe { SelectObject(dc.mem, HGDIOBJ(bmp.0)) };
+        if old.is_invalid() {
+            unsafe { let _ = DeleteObject(HGDIOBJ(bmp.0)); }
+            bail!("couldn't select the recording bitmap");
+        }
         Ok(Self { dc, bmp, old, bits, area, buf_len, pointer, last_press: None, privacy: crate::privacy::Scanner::new(privacy), cursor_hotspot: None })
     }
 
@@ -813,22 +816,20 @@ impl Grabber {
         }
     }
 
-    fn grab(&mut self) -> Option<&[u8]> {
+    fn grab(&mut self) -> Option<(&[u8], Coverage)> {
         let [x, y, w, h] = self.area;
         unsafe {
             let (mem, screen) = (self.dc.mem, self.dc.screen);
-            let blit = || BitBlt(mem, 0, 0, w, h, Some(screen), x, y, SRCCOPY | CAPTUREBLT).is_ok();
-            let copied = match self.privacy.as_mut() {
+            let blit = || crate::capture::copy_bitmap(mem, screen, self.area).is_ok();
+            let coverage = match self.privacy.as_mut() {
                 Some(scan) => scan.run(mem, self.area, None, blit),
-                None => blit(),
-            };
-            if !copied {
-                return None;
-            }
+                None => blit().then_some(Coverage::Clear),
+            }?;
             let mut ci = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
             if self.pointer >= 1 && GetCursorInfo(&mut ci).is_ok() && ci.flags.0 & CURSOR_SHOWING.0 != 0 {
+                let cx = ci.ptScreenPos.x.saturating_sub(x);
+                let cy = ci.ptScreenPos.y.saturating_sub(y);
                 if self.pointer >= 2 {
-                    let _ = GdiFlush();
                     let down = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON].iter().any(|k| GetAsyncKeyState(k.0 as i32) as u16 & 0x8000 != 0);
                     if down {
                         self.last_press = Some(Instant::now());
@@ -837,7 +838,7 @@ impl Grabber {
                         let age = t.elapsed().as_millis();
                         if age < CLICK_MS {
                             let buf = std::slice::from_raw_parts_mut(self.bits as *mut u8, self.buf_len);
-                            highlight(buf, w as usize, h as usize, ci.ptScreenPos.x - x, ci.ptScreenPos.y - y, 1.0 - age as f32 / CLICK_MS as f32);
+                            highlight(buf, w as usize, h as usize, cx, cy, 1.0 - age as f32 / CLICK_MS as f32);
                         }
                     }
                 }
@@ -863,12 +864,14 @@ impl Grabber {
                     }
                 };
                 if let Some((hx, hy)) = hotspot {
-                    let (px, py) = (ci.ptScreenPos.x - hx - x, ci.ptScreenPos.y - hy - y);
+                    let (px, py) = (cx.saturating_sub(hx), cy.saturating_sub(hy));
                     let _ = DrawIconEx(self.dc.mem, px, py, icon, 0, 0, 0, None, DI_NORMAL);
+                    if !GdiFlush().as_bool() {
+                        return None;
+                    }
                 }
             }
-            let _ = GdiFlush();
-            Some(std::slice::from_raw_parts(self.bits as *const u8, self.buf_len))
+            Some((std::slice::from_raw_parts(self.bits as *const u8, self.buf_len), coverage))
         }
     }
 }
@@ -884,8 +887,8 @@ impl Drop for Grabber {
 
 fn highlight(buf: &mut [u8], w: usize, h: usize, cx: i32, cy: i32, strength: f32) {
     const R: i32 = 22;
-    let (x0, x1) = ((cx - R).max(0), (cx + R + 1).min(w as i32));
-    let (y0, y1) = ((cy - R).max(0), (cy + R + 1).min(h as i32));
+    let (x0, x1) = (cx.saturating_sub(R).max(0), cx.saturating_add(R + 1).min(w as i32));
+    let (y0, y1) = (cy.saturating_sub(R).max(0), cy.saturating_add(R + 1).min(h as i32));
     for y in y0..y1 {
         for x in x0..x1 {
             let d = (((x - cx).pow(2) + (y - cy).pow(2)) as f32).sqrt();

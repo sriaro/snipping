@@ -156,27 +156,30 @@ pub(crate) fn spawn_value<T: Send + 'static>(job: impl FnOnce() -> T + Send + 's
     rx
 }
 
+impl PoolState {
+    fn submit(&mut self, job: Job, start: impl FnOnce() -> bool) -> Result<(), Job> {
+        if self.idle <= self.queue.len() && self.alive < workers() && start() {
+            self.alive += 1;
+        }
+        if self.alive == 0 {
+            return Err(job);
+        }
+        self.queue.push_back(job);
+        Ok(())
+    }
+}
+
 fn enqueue(helper: Job, run_if_empty: bool) {
     let pool = pool();
-    let start = {
-        let mut s = lock(&pool.state);
-        s.queue.push_back(helper);
-        let start = s.idle < s.queue.len() && s.alive < workers();
-        if start {
-            s.alive += 1;
-        }
-        start
-    };
-    pool.wake.notify_one();
-    if start && thread::Builder::new().name("snipping-par".into()).spawn(move || serve(pool)).is_err() {
-        let fallback = {
-            let mut s = lock(&pool.state);
-            s.alive -= 1;
-            (run_if_empty && s.alive == 0).then(|| s.queue.pop_back()).flatten()
-        };
-        if let Some(run) = fallback {
+    let queued = lock(&pool.state).submit(helper, || {
+        thread::Builder::new().name("snipping-par".into()).spawn(move || serve(pool)).is_ok()
+    });
+    match queued {
+        Ok(()) => pool.wake.notify_one(),
+        Err(run) if run_if_empty => {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
         }
+        Err(_) => {}
     }
 }
 

@@ -880,7 +880,11 @@ impl LayeredDib {
                 let _ = DeleteDC(dc);
                 return None;
             };
-            SelectObject(dc, HGDIOBJ(bmp.0));
+            if SelectObject(dc, HGDIOBJ(bmp.0)).is_invalid() {
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                return None;
+            }
             (self.dc, self.bmp, self.bits, self.size) = (dc, bmp, bits, (w, h));
         }
         Some(())
@@ -950,6 +954,9 @@ pub(crate) fn monitor_work(mon: HMONITOR) -> [i32; 4] {
 }
 
 pub(crate) fn make_dib(dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, *mut c_void)> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
         ..Default::default()

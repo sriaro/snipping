@@ -16,10 +16,17 @@ const MAX_FRAMES: usize = 4000;
 const MAX_BYTES: u64 = 512 << 20;
 const CANVASES: u64 = 4;
 const MAX_OUTPUT: u64 = 2 << 30;
-const MAX_MS: u32 = 655_350;
+const WEBP_MAX_MS: u32 = 0xff_ffff;
 
 fn shown_ms(ms: u32) -> u32 {
-    if ms <= 10 { 100 } else { ms.min(MAX_MS) }
+    if ms <= 10 { 100 } else { ms }
+}
+
+fn next_delay(remaining: &mut u64, min: u32, max: u32) -> u32 {
+    let max = u64::from(max);
+    let ticks = if *remaining > max { (*remaining - u64::from(min)).min(max) } else { *remaining };
+    *remaining -= ticks;
+    ticks as u32
 }
 
 pub(crate) fn check(w: u32, h: u32, frames: usize) -> Result<()> {
@@ -151,39 +158,28 @@ fn avif_canvas<R: Read + Seek>(r: &mut R) -> Option<(u32, u32)> {
     let end = r.seek(SeekFrom::End(0)).ok()?;
     r.seek(SeekFrom::Start(0)).ok()?;
     let (mut boxes, mut largest) = (0, None);
-    avif_boxes(r, end, 0, &mut boxes, &mut largest);
+    avif_boxes(r, end, 0, &mut boxes, &mut largest)?;
     largest
 }
 
 fn avif_boxes<R: Read + Seek>(r: &mut R, end: u64, depth: usize, boxes: &mut u32, largest: &mut Option<(u32, u32)>) -> Option<()> {
     let mut at = r.stream_position().ok()?;
-    while at + 8 <= end {
+    while at < end {
         *boxes += 1;
         if *boxes > 10_000 {
             return None;
         }
-        let mut head = [0u8; 8];
-        r.read_exact(&mut head).ok()?;
-        let (len, body) = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
-            0 => (end - at, at + 8),
-            1 => {
-                let mut long = [0u8; 8];
-                r.read_exact(&mut long).ok()?;
-                (u64::from_be_bytes(long), at + 16)
+        let part = crate::record::read_mp4_box(at, end, &mut |_, header| r.read_exact(header)).ok()??;
+        let body_len = part.end - part.body;
+        if AVIF_PATH.get(depth).copied() == Some(&part.kind) {
+            let skip = if depth + 1 == AVIF_PATH.len() { 8 } else { 0 };
+            if body_len < skip {
+                return None;
             }
-            n => (n as u64, at + 8),
-        };
-        let next = at.saturating_add(len).min(end);
-        if next < body {
-            return None;
-        }
-        let kind = &head[4..8];
-        if depth < AVIF_PATH.len() && kind == AVIF_PATH[depth] {
-            let first = if depth == AVIF_PATH.len() - 1 { body + 8 } else { body };
-            r.seek(SeekFrom::Start(first)).ok()?;
-            avif_boxes(r, next, depth + 1, boxes, largest)?;
-        } else if depth == AVIF_PATH.len() && kind == b"av01" && body + 28 <= next {
-            r.seek(SeekFrom::Start(body + 24)).ok()?;
+            r.seek(SeekFrom::Start(part.body + skip)).ok()?;
+            avif_boxes(r, part.end, depth + 1, boxes, largest)?;
+        } else if depth == AVIF_PATH.len() && &part.kind == b"av01" && body_len >= 28 {
+            r.seek(SeekFrom::Start(part.body + 24)).ok()?;
             let mut size = [0u8; 4];
             r.read_exact(&mut size).ok()?;
             let size = (u16::from_be_bytes([size[0], size[1]]) as u32, u16::from_be_bytes([size[2], size[3]]) as u32);
@@ -192,8 +188,8 @@ fn avif_boxes<R: Read + Seek>(r: &mut R, end: u64, depth: usize, boxes: &mut u32
                 *largest = Some(size);
             }
         }
-        r.seek(SeekFrom::Start(next)).ok()?;
-        at = next;
+        r.seek(SeekFrom::Start(part.end)).ok()?;
+        at = part.end;
     }
     Some(())
 }
@@ -669,7 +665,7 @@ impl<W: Write + Seek> Sink for Writer<'_, W> {
         let mut out = Capped { inner: self.out.take().context("the animation started twice")?, left: MAX_OUTPUT };
         self.size = w as usize * h as usize * 4;
         self.enc = Some(match self.p.kind {
-            Kind::Gif => Encoding::Gif(GifWriter { p: self.p, enc: gif_encoder(out, w, h, plays)?, w: w as usize, h: h as usize, t: 0, waiting: None, ready: None, canvas: Vec::new(), plays, first_clear: None }),
+            Kind::Gif => Encoding::Gif(GifWriter { p: self.p, enc: gif_encoder(out, w, h, plays)?, w: w as usize, h: h as usize, t: 0, written: 0, waiting: None, ready: None, canvas: Vec::new(), plays, first_clear: None }),
             _ => {
                 if !self.p.lossless && (w > 16383 || h > 16383) {
                     bail!("lossy WebP can't be larger than 16383 px (lossless can be 16384)");
@@ -685,7 +681,7 @@ impl<W: Write + Seek> Sink for Writer<'_, W> {
                 };
                 let head = webp_anim_head(w, h, plays);
                 out.write_all(&head)?;
-                Encoding::Webp(WebpWriter { out, cfg, w: w as usize, h: h as usize, prev: Vec::new(), len: head.len() as u64 })
+                Encoding::Webp(WebpWriter { out, cfg, w: w as usize, h: h as usize, prev: Vec::new(), len: head.len() as u64, written: 0 })
             }
         });
         Ok(())
@@ -797,11 +793,20 @@ struct GifWriter<'p, W: Write> {
     w: usize,
     h: usize,
     t: u64,
+    written: usize,
     waiting: Option<(Vec<u8>, u64)>,
     ready: Option<(Vec<u8>, u64)>,
     canvas: Vec<u8>,
     plays: u32,
     first_clear: Option<Vec<u64>>,
+}
+
+fn gif_hold_frame() -> gif::Frame<'static> {
+    gif::Frame { width: 1, height: 1, palette: Some(vec![0, 0, 0]), transparent: Some(0), buffer: Cow::Owned(vec![0]), ..gif::Frame::default() }
+}
+
+fn gif_frame_boundary(at: u64, start: u64, unchanged: bool) -> Option<u64> {
+    (!unchanged && start.saturating_sub(at) >= 2).then_some(start)
 }
 
 impl<'p, W: Write> GifWriter<'p, W> {
@@ -814,16 +819,17 @@ impl<'p, W: Write> GifWriter<'p, W> {
             }
         }
         let start = (self.t + 5) / 10;
-        self.t += ms as u64;
-        self.waiting = match self.waiting.take() {
-            None => Some((pic, start)),
-            Some((prev, at)) if prev == pic => Some((prev, at)),
-            Some((_, at)) if start < at + 2 => Some((pic, at)),
-            Some((prev, at)) => {
-                self.put(prev, start - at)?;
-                Some((pic, start))
+        self.t += u64::from(ms);
+        let mut next = start;
+        if let Some((prev, at)) = self.waiting.take() {
+            if let Some(boundary) = gif_frame_boundary(at, start, prev == pic) {
+                self.put(prev, boundary - at)?;
+                next = boundary;
+            } else {
+                next = at;
             }
-        };
+        }
+        self.waiting = Some((pic, next));
         Ok(())
     }
 
@@ -853,11 +859,22 @@ impl<'p, W: Write> GifWriter<'p, W> {
         let under = (!self.canvas.is_empty()).then_some(&self.canvas[..]);
         let mut frame = match rect {
             Some(r) => gif_picture(self.p, &pic, w, r, under, gone.is_some())?,
-            None => gif::Frame { width: 1, height: 1, palette: Some(vec![0, 0, 0]), transparent: Some(0), buffer: Cow::Owned(vec![0]), ..gif::Frame::default() },
+            None => gif_hold_frame(),
         };
-        frame.dispose = if gone.is_some() { DisposalMethod::Background } else { DisposalMethod::Keep };
-        frame.delay = delay.clamp(2, u16::MAX as u64) as u16;
-        self.enc.write_frame(&frame).map_err(gif_err)?;
+        let mut remaining = delay.max(2);
+        let mut first = true;
+        let mut hold = None;
+        while remaining > 0 {
+            self.written += 1;
+            check(w as u32, h as u32, self.written)?;
+            let cs = next_delay(&mut remaining, 2, u32::from(u16::MAX));
+            let clear = remaining == 0 && gone.is_some();
+            let part = if first || clear { &mut frame } else { hold.get_or_insert_with(gif_hold_frame) };
+            part.delay = cs as u16;
+            part.dispose = if clear { DisposalMethod::Background } else { DisposalMethod::Keep };
+            self.enc.write_frame(part).map_err(gif_err)?;
+            first = false;
+        }
         if let (Some(_), Some([x0, y0, x1, y1])) = (gone, rect) {
             for y in y0..y1 {
                 pic[(y * w + x0) * 4..(y * w + x1) * 4].fill(0);
@@ -916,6 +933,7 @@ struct WebpWriter<W: Write + Seek> {
     h: usize,
     prev: Vec<u8>,
     len: u64,
+    written: usize,
 }
 
 impl<W: Write + Seek> WebpWriter<W> {
@@ -940,10 +958,16 @@ impl<W: Write + Seek> WebpWriter<W> {
         let (pixels, layout) = convert::webp_pixels(&sub)?;
         let still = zenwebp::EncodeRequest::new(&self.cfg, &pixels, layout, fw as u32, fh as u32).encode().map_err(|e| anyhow!("WebP: {e}"))?;
         let chunks = webp_still_chunks(&still);
-        let head = webp_frame_head([x0, y0, fw, fh].map(|v| v as u32), ms, chunks.len())?;
-        self.out.write_all(&head)?;
-        self.out.write_all(chunks)?;
-        self.len += (head.len() + chunks.len()) as u64;
+        let mut remaining = u64::from(shown_ms(ms));
+        while remaining > 0 {
+            self.written += 1;
+            check(w as u32, h as u32, self.written)?;
+            let span = next_delay(&mut remaining, 11, WEBP_MAX_MS);
+            let head = webp_frame_head([x0, y0, fw, fh].map(|v| v as u32), span, chunks.len())?;
+            self.out.write_all(&head)?;
+            self.out.write_all(chunks)?;
+            self.len += (head.len() + chunks.len()) as u64;
+        }
         self.prev = rgba;
         Ok(())
     }
@@ -981,9 +1005,13 @@ pub(crate) fn webp_still_chunks(still: &[u8]) -> &[u8] {
 }
 
 pub(crate) fn webp_frame_head([x, y, w, h]: [u32; 4], ms: u32, chunks: usize) -> Result<Vec<u8>> {
+    let size = u32::try_from(chunks)?.checked_add(16).context("WebP: the frame is too large")?;
+    if ms > WEBP_MAX_MS {
+        bail!("WebP: the frame duration is too long");
+    }
     let mut head = b"ANMF".to_vec();
-    head.extend_from_slice(&u32::try_from(16 + chunks)?.to_le_bytes());
-    for v in [x / 2, y / 2, w.saturating_sub(1), h.saturating_sub(1), ms.min(0xFF_FFFF)] {
+    head.extend_from_slice(&size.to_le_bytes());
+    for v in [x / 2, y / 2, w.saturating_sub(1), h.saturating_sub(1), ms] {
         head.extend_from_slice(&u24(v));
     }
     head.push(2);

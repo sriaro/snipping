@@ -111,17 +111,36 @@ impl Saver {
     }
 
     fn settled(&mut self) -> bool {
-        if self.busy && self.done.try_recv().is_ok() {
-            self.busy = false;
-        }
+        self.busy = self.busy && matches!(self.done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         !self.busy
     }
 
-    fn run(&mut self) -> Option<bool> {
+    fn run(&mut self, wait: Duration) -> Option<bool> {
         self.go.send(()).ok()?;
-        self.busy = self.done.recv_timeout(LOOK).is_err();
+        self.busy = match self.done.recv_timeout(wait) {
+            Ok(()) => false,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        };
         Some(!self.busy)
     }
+}
+
+fn service_saver(savers: &mut Vec<Saver>, wait: Duration, start: impl FnOnce() -> Option<Saver>) -> bool {
+    let index = match savers.iter_mut().position(Saver::settled) {
+        Some(i) => i,
+        None if savers.len() < SAVERS => {
+            let Some(saver) = start() else { return true };
+            savers.push(saver);
+            savers.len() - 1
+        }
+        None => return true,
+    };
+    if let Some(quick) = savers[index].run(wait) {
+        return quick;
+    }
+    savers.swap_remove(index);
+    true
 }
 
 fn end_of_session(hwnd: HWND, h: &Hooks, closing_app: bool) {
@@ -137,32 +156,16 @@ fn end_of_session(hwnd: HWND, h: &Hooks, closing_app: bool) {
     let until = Instant::now() + h.grace;
     let mut savers: Vec<Saver> = Vec::new();
     loop {
-        let quick = match savers.iter_mut().position(|s| s.settled()) {
-            Some(i) => match savers[i].run() {
-                Some(quick) => quick,
-                None => {
-                    savers.swap_remove(i);
-                    false
-                }
-            },
-            None if savers.len() < SAVERS => match Saver::start(h.step) {
-                Some(mut saver) => {
-                    let quick = saver.run().unwrap_or(false);
-                    savers.push(saver);
-                    quick
-                }
-                None => {
-                    (h.step)();
-                    true
-                }
-            },
-            None => true,
-        };
-        if !(h.busy)() || Instant::now() >= until {
+        let wait = until.saturating_duration_since(Instant::now()).min(LOOK);
+        if wait.is_zero() {
+            break;
+        }
+        let quick = service_saver(&mut savers, wait, || Saver::start(h.step));
+        if !(h.busy)() {
             break;
         }
         if quick {
-            std::thread::sleep(LOOK);
+            std::thread::sleep(until.saturating_duration_since(Instant::now()).min(LOOK));
         }
     }
     ENDING.store(false, Ordering::Release);

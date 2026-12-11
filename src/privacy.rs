@@ -72,8 +72,14 @@ impl Settings {
         };
         let v = v.trim();
         match k {
-            "desktop" => self.desktop = v == "1",
-            "taskbar" => self.taskbar = v == "1",
+            "desktop" | "taskbar" => {
+                let flag = if k == "desktop" { &mut self.desktop } else { &mut self.taskbar };
+                match v {
+                    "0" => *flag = false,
+                    "1" => *flag = true,
+                    _ => {}
+                }
+            }
             "fill" => {
                 if let Some(n) = v.parse::<u8>().ok().filter(|n| usize::from(*n) < FILLS.len()) {
                     self.fill = n;
@@ -265,20 +271,23 @@ fn build(wins: &[Win], area: RECT, desktop: bool) -> Mask {
     }
 }
 
-fn paint(dc: HDC, area: [i32; 4], mask: Mask, brush: HBRUSH) {
-    if matches!(mask, Mask::Clear) {
-        return;
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Coverage {
+    Clear,
+    Masked,
+}
+
+fn paint(dc: HDC, area: [i32; 4], mask: Mask, brush: HBRUSH) -> Option<Coverage> {
     unsafe {
         let whole = RECT { left: 0, top: 0, right: area[2], bottom: area[3] };
-        let filled = match mask {
-            Mask::Part(rgn) => OffsetRgn(rgn.0, -area[0], -area[1]) != RGN_ERROR && FillRgn(dc, rgn.0, brush).as_bool(),
+        let filled = match &mask {
+            Mask::Clear => return Some(Coverage::Clear),
+            Mask::Part(rgn) if let (Some(x), Some(y)) = (area[0].checked_neg(), area[1].checked_neg()) => {
+                OffsetRgn(rgn.0, x, y) != RGN_ERROR && FillRgn(dc, rgn.0, brush).as_bool()
+            }
             _ => false,
         };
-        if !filled {
-            FillRect(dc, &whole, brush);
-        }
-        let _ = GdiFlush();
+        ((filled || FillRect(dc, &whole, brush) != 0) && GdiFlush().as_bool()).then_some(Coverage::Masked)
     }
 }
 
@@ -378,7 +387,14 @@ fn layered_is_opaque(ex: u32, attrs: Option<(u8, u32)>) -> bool {
     flags & LWA_COLORKEY.0 == 0 && (flags & LWA_ALPHA.0 == 0 || alpha == 255)
 }
 
+fn composed_is_opaque(style: u32, ex: u32) -> bool {
+    ex & WS_EX_NOREDIRECTIONBITMAP.0 == 0 || style & WS_CAPTION.0 == WS_CAPTION.0 || style & WS_THICKFRAME.0 != 0
+}
+
 fn window_is_opaque(hwnd: HWND, ex: u32, wr: &RECT) -> bool {
+    if !composed_is_opaque(unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32, ex) {
+        return false;
+    }
     let attrs = (ex & WS_EX_LAYERED.0 != 0 && ex & WS_EX_TRANSPARENT.0 == 0).then(|| {
         let (mut alpha, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
         unsafe { GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)) }.ok().map(|()| (alpha, flags.0))
@@ -522,15 +538,14 @@ impl Scanner {
         self.brush.update(self.set.color());
     }
 
-    pub fn run(&mut self, dc: HDC, area: [i32; 4], skip: Option<HWND>, blit: impl FnOnce() -> bool) -> bool {
+    pub fn run(&mut self, dc: HDC, area: [i32; 4], skip: Option<HWND>, blit: impl FnOnce() -> bool) -> Option<Coverage> {
         let before = self.scan(area, skip);
         if !blit() {
-            return false;
+            return None;
         }
         let current = before.join(self.scan(area, skip));
         let mask = self.with_recent(current);
-        paint(dc, area, mask, self.brush.handle);
-        true
+        paint(dc, area, mask, self.brush.handle)
     }
 
     fn with_recent(&mut self, current: Mask) -> Mask {

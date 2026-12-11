@@ -379,6 +379,7 @@ struct App {
     autostart: bool,
     settings: Option<SettingsWindow>,
     convert: Option<convert_ui::ConvertWindow>,
+    request_retry: Option<Instant>,
     hotkeys: [Option<HotKey>; config::ACTION_COUNT],
     recorder: Option<record::Recorder>,
     pending_save: Option<PendingSave>,
@@ -1572,9 +1573,10 @@ impl App {
             None => (0, 0),
         };
         let proxy = self.proxy.clone();
+        let owner = self.window.clone();
         self.end_capture();
         std::thread::spawn(move || {
-            let Err(e) = app_pins::put_picture_on_clipboard(w, h, &px) else {
+            let Err(e) = app_pins::put_picture_on_clipboard(owner.as_deref(), w, h, &px) else {
                 return;
             };
             beep();
@@ -2339,6 +2341,9 @@ impl ApplicationHandler<UserEvent> for App {
         if !self.quitting && self.session.is_none() && let Some(at) = self.capture_warmup.retry_at {
             wake = Some(wake.map_or(at, |w| w.min(at)));
         }
+        if !self.quitting && self.request_retry.take_if(|at| *at <= now).is_some() {
+            let _ = self.proxy.send_event(UserEvent::ConvertRequest);
+        }
         let due = self.settings.as_mut().map(|s| [s.message_fades_at(), s.marquee_wake(), s.frame_wake()]).unwrap_or_default();
         let convert_due = self.convert.as_mut().and_then(|c| c.frame_wake());
         let tray_wake = (|| {
@@ -2356,7 +2361,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.tray_check = Some(next);
             Some(next.0)
         })();
-        for at in due.into_iter().flatten().chain(convert_due).chain(tray_wake) {
+        for at in due.into_iter().flatten().chain(convert_due).chain(tray_wake).chain(self.request_retry.filter(|_| !self.quitting)) {
             wake = Some(wake.map_or(at, |w| w.min(at)));
         }
         el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
@@ -3010,6 +3015,7 @@ fn main() -> Result<()> {
         autostart: config::autostart_enabled(),
         settings: None,
         convert: None,
+        request_retry: None,
         hotkeys: [None; config::ACTION_COUNT],
         recorder: None,
         pending_save: None,

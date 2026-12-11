@@ -1,6 +1,7 @@
 use crate::anim::{align_webp_bounds, webp_anim_head, webp_frame_head, webp_still_chunks};
 use crate::convert::{Folders, PartFile};
 use crate::mp4::Mp4Writer;
+use crate::privacy::Coverage;
 use crate::par::{parallel_pair, spawn_value, workers};
 use anyhow::{Result, anyhow, bail};
 use gif::{DisposalMethod, Encoder, Frame, Repeat};
@@ -116,8 +117,11 @@ impl Settings {
         !self.mp4 && !self.webp
     }
 
-    pub fn tolerance(&self) -> u8 {
-        [0, 2, 5, 10][self.filter.min(3) as usize]
+    fn tolerance(&self, coverage: Coverage) -> u8 {
+        match coverage {
+            Coverage::Clear => [0, 2, 5, 10][self.filter.min(3) as usize],
+            Coverage::Masked => 0,
+        }
     }
 
     pub fn out_size(&self, w: u32, h: u32) -> (u32, u32) {
@@ -191,20 +195,17 @@ impl<T, D> OrderedQueue<T, D> {
 
     fn drain_ready(&mut self, emit: &mut impl FnMut(T, Option<D>) -> Result<()>) -> Result<()> {
         while let Some(front) = self.items.front_mut() {
+            if let PendingJob::Running(rx) = &front.task {
+                match rx.try_recv() {
+                    Ok(val) => front.task = PendingJob::Ready(val),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => bail!("the encoder stopped unexpectedly"),
+                }
+            }
             if front.meta.is_none() {
                 break;
             }
-            match &front.task {
-                PendingJob::Ready(_) => self.drain_one(emit)?,
-                PendingJob::Running(rx) => match rx.try_recv() {
-                    Ok(val) => {
-                        let Some(job) = self.items.pop_front() else { break };
-                        self.inflight = self.inflight.saturating_sub(job.bytes);
-                        emit(val, job.meta)?;
-                    }
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-                },
-            }
+            self.drain_one(emit)?;
         }
         Ok(())
     }
@@ -617,8 +618,8 @@ impl Pipeline {
         })
     }
 
-    pub fn frame(&mut self, at: Instant, bgra: &mut [u8]) -> Result<Flow> {
-        let flow = self.encode_frame(at, bgra)?;
+    pub fn frame(&mut self, at: Instant, bgra: &mut [u8], coverage: Coverage) -> Result<Flow> {
+        let flow = self.encode_frame(at, bgra, coverage)?;
         self.checkpoint(at)?;
         Ok(flow)
     }
@@ -641,7 +642,7 @@ impl Pipeline {
         Ok(())
     }
 
-    fn encode_frame(&mut self, at: Instant, bgra: &mut [u8]) -> Result<Flow> {
+    fn encode_frame(&mut self, at: Instant, bgra: &mut [u8], coverage: Coverage) -> Result<Flow> {
         let (iw, ih) = self.in_size;
         let (ow, oh) = (self.out_size.0 as usize, self.out_size.1 as usize);
         if bgra.len() != iw as usize * ih as usize * 4 {
@@ -666,7 +667,7 @@ impl Pipeline {
             }
             self.mask.fill(1);
             [0, 0, ow, oh]
-        } else if let Some(bounds) = changed_recording_bounds(src, &mut self.shown, &mut self.mask, ow, self.s.tolerance()) {
+        } else if let Some(bounds) = changed_recording_bounds(src, &mut self.shown, &mut self.mask, ow, self.s.tolerance(coverage)) {
             bounds
         } else {
             return Ok(Flow::Continue);
