@@ -357,9 +357,6 @@ fn sweep_orphans(dir: &Path, mut orphaned: impl FnMut(u32) -> bool) -> Vec<PathB
                 {
                     if path.extension().is_some_and(|e| e == "first") {
                         kept.extend(recover_locked_file(&original, lock));
-                        if fs::symlink_metadata(&path).is_ok() {
-                            let _ = remove_stage(&path);
-                        }
                     } else {
                         let _ = remove_stage(&path);
                     }
@@ -565,7 +562,7 @@ impl WebpReader<'_> {
 }
 
 fn riff_chunk(file: &mut WebpReader<'_>, at: u64, end: u64) -> io::Result<Option<RiffChunk>> {
-    if end - at < 8 {
+    if end.saturating_sub(at) < 8 {
         return Ok(None);
     }
     let tag = file.read_at::<8>(at)?;

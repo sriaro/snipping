@@ -35,7 +35,7 @@ pub struct Settings {
 
 fn app_key(name: &str) -> Option<String> {
     let key = name.trim().to_lowercase();
-    (!key.is_empty() && key.len() <= 260 && !key.contains(['|', '\\', '/']) && !key.chars().any(char::is_control)).then_some(key)
+    (!key.is_empty() && key.encode_utf16().count() <= 260 && !key.contains(['|', '\\', '/']) && !key.chars().any(char::is_control)).then_some(key)
 }
 
 impl Settings {
@@ -51,18 +51,18 @@ impl Settings {
         self.apps.binary_search_by(|a| a.as_str().cmp(app)).is_ok()
     }
 
-    pub fn toggle_app(&mut self, name: &str) -> bool {
-        let Some(key) = app_key(name) else { return false };
+    pub fn toggle_app(&mut self, name: &str) -> Result<bool, &'static str> {
+        let key = app_key(name).ok_or("This app name is not supported")?;
         match self.apps.binary_search(&key) {
             Ok(i) => {
                 self.apps.remove(i);
-                false
+                Ok(false)
             }
             Err(i) if self.apps.len() < MAX_APPS => {
                 self.apps.insert(i, key);
-                true
+                Ok(true)
             }
-            Err(_) => false,
+            Err(_) => Err("The hidden apps list is full. Unhide another app first."),
         }
     }
 

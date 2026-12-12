@@ -1,7 +1,7 @@
 use crate::convert::{self, Kind};
 use crate::menu::{self, Entry};
 use crate::pin::{Pin, PinCmd, size_ok, valid_image};
-use crate::{App, MenuAction, beep, config, dialogs, hwnd_of};
+use crate::{App, DropEvent, MenuAction, UserEvent, beep, config, dialogs, hwnd_of};
 use std::ffi::c_void;
 use tray_icon::menu::MenuId;
 use windows::Win32::Foundation::*;
@@ -273,12 +273,17 @@ impl App {
                 let owner = hwnd_of(&self.pins[i].window).map(|h| h.0 as isize);
                 let (w, h, px) = self.pins[i].image();
                 let px = px.to_vec();
-                std::thread::spawn(move || {
+                let dialog = dialogs::new_token();
+                let proxy = self.proxy.clone();
+                let started = std::thread::Builder::new().name("save-pin".into()).spawn(move || {
+                    let _done = DropEvent(proxy, move || UserEvent::PinSaveFinished(dialog));
                     const TYPES: [(Kind, &str); 4] = [(Kind::Png, "PNG (lossless)"), (Kind::Jpeg, "JPEG (high quality)"), (Kind::Webp, "WebP (lossless)"), (Kind::Ico, "Icon (up to 256 px)")];
                     let owner = owner.map(|v| HWND(v as *mut c_void));
                     let listed = TYPES.map(|(k, label)| (label, k.ext()));
-                    let Ok(Some((mut path, picked, overwrite))) = dialogs::save_formats_token(dialogs::new_token(), owner, &stem, &listed) else {
-                        return;
+                    let (mut path, picked, overwrite) = match dialogs::save_formats_token(dialog, owner, &stem, &listed) {
+                        Ok(Some(choice)) => choice,
+                        Ok(None) => return,
+                        Err(_) => return beep(),
                     };
                     let kind = path.extension().and_then(|e| e.to_str()).and_then(Kind::from_extension).unwrap_or(TYPES[picked].0);
                     let changed = crate::append_missing_extension(&mut path, kind.ext());
@@ -292,6 +297,11 @@ impl App {
                         crate::beep();
                     }
                 });
+                if started.is_ok() {
+                    self.pin_saves.push(dialog);
+                } else {
+                    beep();
+                }
             }
             PinCmd::Convert => {}
             PinCmd::Shadow => { let v = !self.pins[i].shadow; self.pins[i].set_shadow(v); }

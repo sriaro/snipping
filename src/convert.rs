@@ -196,13 +196,19 @@ fn check_buffer(w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn fit_size(w: u32, h: u32, bw: u32, bh: u32) -> (u32, u32) {
+    let [w, h, bw, bh] = [w, h, bw, bh].map(|n| u64::from(n.max(1)));
+    if h * bw <= w * bh {
+        (bw as u32, ((h * bw + w / 2) / w).max(1) as u32)
+    } else {
+        (((w * bh + h / 2) / h).max(1) as u32, bh as u32)
+    }
+}
+
 pub(crate) fn resized_size(w: u32, h: u32, mode: ResizeMode) -> (u32, u32) {
     match mode {
         ResizeMode::Percent(p) => (((w as f32 * p / 100.0).round() as u32).max(1), ((h as f32 * p / 100.0).round() as u32).max(1)),
-        ResizeMode::Fit(bw, bh) => {
-            let k = (bw as f32 / w as f32).min(bh as f32 / h as f32);
-            (((w as f32 * k).round() as u32).max(1), ((h as f32 * k).round() as u32).max(1))
-        }
+        ResizeMode::Fit(bw, bh) => fit_size(w, h, bw, bh),
         ResizeMode::Exact(ew, eh) => (ew.max(1), eh.max(1)),
     }
 }
@@ -245,19 +251,19 @@ pub fn resize(rgba: Vec<u8>, w: u32, h: u32, mode: ResizeMode, filter: ResizeFil
         return Ok((rgba, w, h));
     }
     check_resized(nw, nh)?;
-    let opaque = is_opaque(&rgba);
+    let premultiply = filter != ResizeFilter::Nearest && !is_opaque(&rgba);
     let pt = || anyhow!("resize: pixel type");
     let mut src = Image::from_vec_u8(w, h, rgba, PixelType::U8x4).map_err(resize_err)?;
     let out = pixel_buffer(nw as usize * nh as usize * 4, 0u8)?;
     let mut dst = Image::from_vec_u8(nw, nh, out, PixelType::U8x4).map_err(resize_err)?;
     let muldiv = MulDiv::default();
-    if !opaque {
+    if premultiply {
         muldiv.multiply_alpha_inplace_typed(&mut src.image_view_mut::<U8x4>().ok_or_else(pt)?).map_err(resize_err)?;
     }
     let from = src.image_view::<U8x4>().ok_or_else(pt)?;
     let mut to = dst.image_view_mut::<U8x4>().ok_or_else(pt)?;
     Resizer::new().resize_typed(&from, &mut to, &ResizeOptions::new().resize_alg(resize_alg(filter)).use_alpha(false)).map_err(resize_err)?;
-    if !opaque {
+    if premultiply {
         muldiv.divide_alpha_inplace_typed(&mut to).map_err(resize_err)?;
     }
     drop(to);
@@ -1421,19 +1427,24 @@ impl<'a> PartFile<'a> {
         let file = out.get_ref();
         prepare(file)?;
         file.sync_all()?;
-        let (handle, size) = (HANDLE(file.as_raw_handle()), size_of::<FILE_BASIC_INFO>() as u32);
-        let mut info = FILE_BASIC_INFO::default();
-        unsafe { GetFileInformationByHandleEx(handle, FileBasicInfo, &mut info as *mut _ as *mut c_void, size) }?;
+        let handle = HANDLE(file.as_raw_handle());
+        let info = file_basic_info(handle)?;
         let attrs = info.FileAttributes & !(FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_TEMPORARY.0);
         if attrs != info.FileAttributes {
             let set = FILE_BASIC_INFO { FileAttributes: if attrs == 0 { FILE_ATTRIBUTE_NORMAL.0 } else { attrs }, ..Default::default() };
-            unsafe { SetFileInformationByHandle(handle, FileBasicInfo, &set as *const _ as *const c_void, size) }?;
+            unsafe { SetFileInformationByHandle(handle, FileBasicInfo, &set as *const _ as *const c_void, size_of::<FILE_BASIC_INFO>() as u32) }?;
         }
         if *doomed {
             delete_on_close(file, false)?;
         }
         Ok(self.file.take().unwrap().0)
     }
+}
+
+fn file_basic_info(handle: HANDLE) -> io::Result<FILE_BASIC_INFO> {
+    let mut info = FILE_BASIC_INFO::default();
+    unsafe { GetFileInformationByHandleEx(handle, FileBasicInfo, (&mut info as *mut FILE_BASIC_INFO).cast(), size_of::<FILE_BASIC_INFO>() as u32) }?;
+    Ok(info)
 }
 
 fn delete_on_close(f: &File, delete: bool) -> io::Result<()> {
@@ -1795,12 +1806,62 @@ fn observed_output_numbers(dir: &Path, stem: &str, ext: &str) -> Option<[u64; OU
     Some(occupied)
 }
 
-fn place_result(dir: &Path, name: &str, if_exists: IfExists, src: &Source, claims: &Claims, part: impl FnOnce(&Path) -> io::Result<PathBuf> + Send) -> Result<Option<PathBuf>> {
+#[derive(PartialEq)]
+struct FileVersion {
+    id: FILE_ID_INFO,
+    len: u64,
+    modified: i64,
+    changed: i64,
+}
+
+impl FileVersion {
+    fn read(path: &Path) -> Option<Self> {
+        let file = File::options().read(true).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path).ok()?;
+        let meta = file.metadata().ok().filter(|m| m.is_file() && !m.is_symlink())?;
+        let mut id = FILE_ID_INFO::default();
+        let handle = HANDLE(file.as_raw_handle());
+        unsafe { GetFileInformationByHandleEx(handle, FileIdInfo, (&mut id as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32) }.ok()?;
+        let info = file_basic_info(handle).ok()?;
+        Some(Self { id, len: meta.len(), modified: info.LastWriteTime, changed: info.ChangeTime })
+    }
+}
+
+struct Conversion<'a> {
+    source: &'a Source,
+    version: Option<FileVersion>,
+    stop: &'a Stop<'a>,
+}
+
+impl<'a> Conversion<'a> {
+    fn new(source: &'a Source, out: &Output, stop: &'a Stop) -> Self {
+        let version = match source {
+            Source::File(path) if out.delete_original || out.if_exists == IfExists::Overwrite => FileVersion::read(path),
+            _ => None,
+        };
+        Self { source, version, stop }
+    }
+
+    fn unchanged(&self, path: &Path) -> bool {
+        self.version.as_ref().is_some_and(|before| FileVersion::read(path).as_ref() == Some(before))
+    }
+
+    fn replace_output(&self, part: &Path, target: &Path) -> Result<()> {
+        if let Source::File(orig) = self.source && same_file(orig, target) && !self.unchanged(orig) {
+            bail!("the original file changed or could not be verified");
+        }
+        check_cancelled(self.stop)?;
+        fs::rename(part, target)?;
+        Ok(())
+    }
+}
+
+fn place_result(dir: &Path, name: &str, if_exists: IfExists, job: &Conversion, claims: &Claims, part: impl FnOnce(&Path) -> io::Result<PathBuf> + Send) -> Result<Option<PathBuf>> {
     use ErrorKind::{AlreadyExists, PermissionDenied};
 
     let target = dir.join(name);
     let overwrite = if_exists == IfExists::Overwrite;
-    let preferred = overwrite.then(|| claims.reserve(&target, Some(src))).flatten();
+    let preferred = overwrite.then(|| claims.reserve(&target, Some(job.source))).flatten();
     let skip = if_exists == IfExists::Skip;
     if skip && target.symlink_metadata().is_ok() {
         return Ok(None);
@@ -1817,12 +1878,8 @@ fn place_result(dir: &Path, name: &str, if_exists: IfExists, src: &Source, claim
         (prepare(), None)
     };
     let part = part?;
-    if let Some(mut claim) = preferred {
-        replace_with(&part, &target)?;
-        claim.key = None;
-        return Ok(Some(target));
-    }
     let publish = |n| -> Result<Option<PathBuf>> {
+        check_cancelled(job.stop)?;
         let path = if n == 1 { target.clone() } else { numbered_path(n) };
         if n != 1 && path.symlink_metadata().is_ok() {
             return Ok(None);
@@ -1831,6 +1888,7 @@ fn place_result(dir: &Path, name: &str, if_exists: IfExists, src: &Source, claim
         if overwrite && claim.is_none() {
             return Ok(None);
         }
+        check_cancelled(job.stop)?;
         match rename_new(&part, &path) {
             Ok(()) => {
                 if let Some(mut claim) = claim {
@@ -1842,7 +1900,12 @@ fn place_result(dir: &Path, name: &str, if_exists: IfExists, src: &Source, claim
             Err(e) => Err(e.into()),
         }
     };
-    let result = if skip {
+    let result = if let Some(mut claim) = preferred {
+        job.replace_output(&part, &target).map(|()| {
+            claim.key = None;
+            Some(target)
+        })
+    } else if skip {
         publish(1)
     } else {
         let numbered = iter::once_with(|| indexed.or_else(|| observed_output_numbers(dir, stem, ext))).flat_map(|occupied| {
@@ -1914,7 +1977,34 @@ fn encode_still_picture(pic: Picture, p: &Params, stop: &Stop) -> Result<(u32, u
 pub struct Estimate {
     pub bytes: u64,
     pub original: Option<u64>,
-    pub psnr: Option<f64>,
+    pub comparison: PixelComparison,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PixelComparison {
+    Unavailable,
+    Identical,
+    Psnr(f64),
+}
+
+fn compare_pixels(reference: &[u8], decoded: &[u8]) -> PixelComparison {
+    if reference.is_empty() || reference.len() != decoded.len() || !reference.len().is_multiple_of(4) {
+        return PixelComparison::Unavailable;
+    }
+    if reference == decoded {
+        return PixelComparison::Identical;
+    }
+    let mut squared = 0u64;
+    let mut opaque = true;
+    for (a, b) in reference.as_chunks::<4>().0.iter().zip(decoded.as_chunks::<4>().0) {
+        opaque &= a[3] == 255 && b[3] == 255;
+        for k in 0..4 {
+            let d = u64::from(a[k].abs_diff(b[k]));
+            squared += d * d;
+        }
+    }
+    let samples = reference.len() / 4 * if opaque { 3 } else { 4 };
+    PixelComparison::Psnr(10.0 * (255.0 * 255.0 * samples as f64 / squared as f64).log10())
 }
 
 fn prepare_ref(px: Vec<u8>, w: u32, h: u32, icc: Option<&[u8]>, p: &Params) -> Result<(Vec<u8>, u32, u32)> {
@@ -1990,27 +2080,12 @@ fn estimate_unguarded(src: &Source, p: &Params) -> Result<Estimate> {
         Source::File(path) => fs::metadata(path).ok().map(|m| m.len()),
         Source::Pixels { .. } => None,
     };
-    let mut est = Estimate { bytes: bytes.len() as u64, original, psnr: None };
-    if (ow, oh) != (w, h) {
-        return Ok(est);
-    }
-    let (back, bw, bh) = decode_estimate(p.kind, &bytes)?;
-    if (bw, bh) != (w, h) {
-        return Ok(est);
-    }
-    let (mut sq, mut n) = (0f64, 0u64);
-    for (a, b) in reference.as_chunks::<4>().0.iter().zip(back.as_chunks::<4>().0.iter()) {
-        if a[3] == 0 && b[3] == 0 {
-            continue;
+    let mut est = Estimate { bytes: bytes.len() as u64, original, comparison: PixelComparison::Unavailable };
+    if (ow, oh) == (w, h) {
+        let (back, bw, bh) = decode_estimate(p.kind, &bytes)?;
+        if (bw, bh) == (w, h) {
+            est.comparison = compare_pixels(&reference, &back);
         }
-        for k in 0..3 {
-            let d = a[k] as f64 - b[k] as f64;
-            sq += d * d;
-        }
-        n += 3;
-    }
-    if sq > 0.0 && n > 0 {
-        est.psnr = Some(10.0 * (255.0 * 255.0 / (sq / n as f64)).log10());
     }
     Ok(est)
 }
@@ -2018,6 +2093,7 @@ fn estimate_unguarded(src: &Source, p: &Params) -> Result<Estimate> {
 pub fn run_one(src: &Source, n: usize, p: &Params, out: &Output, claims: &Claims, stop: &Stop) -> Option<Outcome> {
     let result = guarded("conversion", || {
         check_cancelled(stop)?;
+        let job = Conversion::new(src, out, stop);
         let ext = p.kind.ext();
         let dir = out.dir.clone().or_else(|| src.folder()).unwrap_or_else(|| PathBuf::from("."));
         let anim = match src {
@@ -2030,7 +2106,7 @@ pub fn run_one(src: &Source, n: usize, p: &Params, out: &Output, claims: &Claims
         let written = match anim {
             Some((w, h, part)) => {
                 check_cancelled(stop)?;
-                place_result(&dir, &output_name(out, src, n, w, h, ext), out.if_exists, src, claims, move |_| part.keep())?
+                place_result(&dir, &output_name(out, src, n, w, h, ext), out.if_exists, &job, claims, move |_| part.keep())?
             }
             None => {
                 let (w, h, bytes) = match src {
@@ -2051,14 +2127,14 @@ pub fn run_one(src: &Source, n: usize, p: &Params, out: &Output, claims: &Claims
                 };
                 check_cancelled(stop)?;
                 make_dirs(&dir, &claims.folders)?;
-                place_result(&dir, &output_name(out, src, n, w, h, ext), out.if_exists, src, claims, |target| {
+                place_result(&dir, &output_name(out, src, n, w, h, ext), out.if_exists, &job, claims, |target| {
                     write_part(target, &bytes, Some(&claims.folders))
                 })?
             }
         };
         Ok(match written {
             Some(path) => match src {
-                Source::File(orig) if out.delete_original && !stop() => match recycle_original(orig, &path) {
+                Source::File(orig) if out.delete_original => match recycle_original(orig, &path, &job) {
                     Some(why) => Outcome::Kept(path, why),
                     None => Outcome::Done(path),
                 },
@@ -2073,7 +2149,7 @@ pub fn run_one(src: &Source, n: usize, p: &Params, out: &Output, claims: &Claims
     }
 }
 
-fn recycle_original(orig: &Path, result: &Path) -> Option<&'static str> {
+fn recycle_original(orig: &Path, result: &Path, job: &Conversion) -> Option<&'static str> {
     if same_file(orig, result) {
         return None;
     }
@@ -2095,6 +2171,12 @@ fn recycle_original(orig: &Path, result: &Path) -> Option<&'static str> {
         fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0 | FOF_WANTNUKEWARNING.0) as u16,
         ..Default::default()
     };
+    if !job.unchanged(orig) {
+        return Some("the file changed or could not be verified");
+    }
+    if (job.stop)() {
+        return Some("conversion was cancelled");
+    }
     let ok = unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() };
     (!ok).then_some("it couldn't be moved to the Recycle Bin")
 }
@@ -2332,45 +2414,49 @@ pub fn run_batch(items: Vec<Source>, p: Params, out: Output, threads: usize, pro
     let next = AtomicUsize::new(0);
     let threads = threads.clamp(1, items.len().max(1));
     let (gate, claims) = (MemoryGate::new(), Claims::new(&items, out.if_exists));
-    thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                crate::par::lower_priority();
-                let stop = || progress.cancel.load(Ordering::Relaxed);
+    let work = || {
+        crate::par::lower_priority();
+        let stop = || progress.cancel.load(Ordering::Relaxed);
+        loop {
+            if stop() {
+                break;
+            }
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(src) = items.get(i) else { break };
+            let weight = panic::catch_unwind(AssertUnwindSafe(|| memory_weight(src, &p))).unwrap_or_else(|_| unknown_still_weight());
+            let hold = {
+                let mut used = crate::par::lock(&gate.used);
                 loop {
                     if stop() {
-                        break;
+                        break None;
                     }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(src) = items.get(i) else { break };
-                    let weight = panic::catch_unwind(AssertUnwindSafe(|| memory_weight(src, &p))).unwrap_or_else(|_| unknown_still_weight());
-                    let hold = {
-                        let mut used = crate::par::lock(&gate.used);
-                        loop {
-                            if stop() {
-                                break None;
-                            }
-                            if *used == 0 || used.saturating_add(weight) <= gate.budget {
-                                *used = used.saturating_add(weight);
-                                break Some(Hold(&gate, weight));
-                            }
-                            used = gate.freed.wait_timeout(used, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
-                        }
-                    };
-                    let Some(hold) = hold else {
-                        break;
-                    };
-                    let outcome = run_one(src, i + 1, &p, &out, &claims, &stop);
-                    drop(hold);
-                    let Some(outcome) = outcome else { break };
-                    if let Ok(mut o) = progress.outcomes.lock() {
-                        o[i] = Some(outcome);
+                    if *used == 0 || used.saturating_add(weight) <= gate.budget {
+                        *used = used.saturating_add(weight);
+                        break Some(Hold(&gate, weight));
                     }
-                    progress.finished.fetch_add(1, Ordering::Relaxed);
-                    notify();
+                    used = gate.freed.wait_timeout(used, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
                 }
-            });
+            };
+            let Some(hold) = hold else {
+                break;
+            };
+            let outcome = run_one(src, i + 1, &p, &out, &claims, &stop);
+            drop(hold);
+            let Some(outcome) = outcome else { break };
+            if let Ok(mut o) = progress.outcomes.lock() {
+                o[i] = Some(outcome);
+            }
+            progress.finished.fetch_add(1, Ordering::Relaxed);
+            notify();
         }
+    };
+    thread::scope(|s| {
+        for _ in 1..threads {
+            if thread::Builder::new().spawn_scoped(s, work).is_err() {
+                break;
+            }
+        }
+        work();
     });
     let mut made = mem::take(&mut *crate::par::lock(&claims.folders.0));
     made.sort_by_key(|(dir, _)| Reverse(dir.components().count()));

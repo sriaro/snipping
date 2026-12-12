@@ -591,10 +591,12 @@ impl App {
         let msg = if name == "*" {
             self.config.privacy.apps.clear();
             "No apps are hidden now".to_string()
-        } else if self.config.privacy.toggle_app(name) {
-            format!("{name} is hidden in screenshots and recordings")
         } else {
-            format!("{name} is no longer hidden")
+            match self.config.privacy.toggle_app(name) {
+                Ok(true) => format!("{name} is hidden in screenshots and recordings"),
+                Ok(false) => format!("{name} is no longer hidden"),
+                Err(message) => return self.settings_msg(Some(message), true),
+            }
         };
         self.save_settings_message(Some(&msg));
         if let Some(s) = &self.settings {

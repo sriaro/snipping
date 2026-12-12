@@ -114,6 +114,7 @@ enum UserEvent {
     SessionEnding,
     CloseApp,
     ShotWritten,
+    PinSaveFinished(u64),
     RecBar(recbar::Ev),
     PickColor(usize, usize, Option<[u8; 3]>, bool),
     SaveChosen(u64, Result<Option<(PathBuf, bool)>, String>),
@@ -138,9 +139,9 @@ struct PendingSave {
     px: Vec<u8>,
 }
 
-struct DropEvent(EventLoopProxy<UserEvent>, fn() -> UserEvent);
+struct DropEvent<F: Fn() -> UserEvent = fn() -> UserEvent>(EventLoopProxy<UserEvent>, F);
 
-impl Drop for DropEvent {
+impl<F: Fn() -> UserEvent> Drop for DropEvent<F> {
     fn drop(&mut self) {
         let _ = self.0.send_event((self.1)());
     }
@@ -392,6 +393,7 @@ struct App {
     saving: u32,
     quitting: bool,
     writing: u32,
+    pin_saves: Vec<u64>,
     quit_by: Option<Instant>,
     converting: Vec<Arc<convert::Progress>>,
     estimating: bool,
@@ -673,8 +675,7 @@ impl App {
             && self.pins.is_empty()
             && self.pending_pins.is_empty()
             && self.saving == 0
-            && self.pending_save.is_none()
-            && self.writes_pending() == 0;
+            && !self.writes_pending();
         if !wait && idle {
             mem::trim();
         }
@@ -759,15 +760,24 @@ impl App {
     }
 
     fn quit(&mut self, el: &ActiveEventLoop) {
+        if self.quitting {
+            return self.quit_if_waiting(el);
+        }
         self.remember_convert_options();
         recbar::close();
         self.stop_recorder(false);
         self.converting.iter().for_each(|p| p.cancel.store(true, Relaxed));
-        if self.quitting || (self.recordings_done() && self.writes_pending() == 0) {
+        if self.recordings_done() && !self.writes_pending() {
             return el.exit();
         }
         self.quitting = true;
         self.quit_by = Some(Instant::now() + QUIT_WAIT);
+        if let Some(p) = &self.pending_save {
+            dialogs::close_dialog(p.dialog);
+        }
+        for &dialog in &self.pin_saves {
+            dialogs::close_dialog(dialog);
+        }
         unsafe {
             if let Ok(m) = CreateMutexW(None, true, QUITTING) && GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(m);
@@ -798,12 +808,12 @@ impl App {
         self.recorder.is_none() && self.finishing.is_empty() && self.saving == 0
     }
 
-    fn writes_pending(&self) -> u32 {
-        self.writing + app_convert::running(&self.converting)
+    fn writes_pending(&self) -> bool {
+        self.writing > 0 || !self.pin_saves.is_empty() || self.pending_save.is_some() || app_convert::running(&self.converting) > 0
     }
 
     fn quit_if_waiting(&self, el: &ActiveEventLoop) {
-        if self.quitting && self.recordings_done() && (self.writes_pending() == 0 || self.quit_by.is_some_and(|at| Instant::now() >= at)) {
+        if self.quitting && self.recordings_done() && (!self.writes_pending() || self.quit_by.is_some_and(|at| Instant::now() >= at)) {
             el.exit();
         }
     }
@@ -817,9 +827,9 @@ impl App {
     }
 
     fn write_shot(&mut self, mut target: SaveTarget, params: convert::Params, w: u32, h: u32, rgba: Vec<u8>) {
-        self.writing += 1;
-        let done = DropEvent(self.proxy.clone(), || UserEvent::ShotWritten);
-        std::thread::spawn(move || {
+        let proxy = self.proxy.clone();
+        let started = std::thread::Builder::new().name("save-shot".into()).spawn(move || {
+            let done = DropEvent(proxy, || UserEvent::ShotWritten);
             par::lower_priority();
             let mut ext = params.kind.ext();
             let bytes = match convert::encode(&params, w, h, &rgba) {
@@ -861,6 +871,13 @@ impl App {
             };
             convert::message_box(&format!("Snipping couldn't save the screenshot to {}.\n\n{e}\n\n{outcome}", short_path(&wanted, 64)));
         });
+        if started.is_ok() {
+            self.writing += 1;
+            self.end_capture();
+        } else {
+            beep();
+            self.pulse_save();
+        }
     }
 
     fn start_capture(&mut self, copy_on_select: bool, record: bool) {
@@ -1529,7 +1546,6 @@ impl App {
             Item::Undo => self.history_op(Layer::undo),
             Item::Redo => self.history_op(Layer::redo),
             Item::Pin => {
-                self.finish_text();
                 if let Some((w, h, rgba)) = self.selection_pixels() {
                     if !pin::size_ok(w, h) {
                         beep();
@@ -1547,7 +1563,10 @@ impl App {
         }
     }
 
-    fn selection_pixels(&self) -> Option<(u32, u32, Vec<u8>)> {
+    fn selection_pixels(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.finish_edit();
+        self.finish_stroke();
+        self.finish_text();
         let s = self.session.as_ref()?;
         let Sel::Done(r) = s.sel else { return None };
         let (w, h, mut px) = s.frame.crop_rgba(r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32);
@@ -1561,7 +1580,6 @@ impl App {
     }
 
     fn copy_selection(&mut self) {
-        self.finish_text();
         let Some((w, h, px)) = self.selection_pixels() else {
             return;
         };
@@ -1592,7 +1610,6 @@ impl App {
     }
 
     fn save_selection(&mut self) {
-        self.finish_text();
         let Some((w, h, px)) = self.selection_pixels() else {
             return;
         };
@@ -1614,7 +1631,7 @@ impl App {
             self.pending_save = Some(PendingSave { id, dialog, params, w, h, px });
             self.save_redraw_until = None;
             self.request_redraw();
-            std::thread::spawn(move || {
+            if std::thread::Builder::new().name("save-dialog".into()).spawn(move || {
                 let owner = owner.map(|v| HWND(v as *mut c_void));
                 let ready_proxy = proxy.clone();
                 let res = dialogs::save_formats_token_ready(dialog, owner, &stem, &[(label, ext)], move || {
@@ -1622,10 +1639,13 @@ impl App {
                 })
                 .map_err(|e| format!("{e:#}"));
                 let _ = proxy.send_event(UserEvent::SaveChosen(id, res));
-            });
+            }).is_err() {
+                self.pending_save = None;
+                beep();
+                self.pulse_save();
+            }
             return;
         };
-        self.end_capture();
         self.write_shot(target, params, w, h, px);
     }
 
@@ -1964,8 +1984,8 @@ impl App {
         if self.session.as_mut().is_some_and(|s| s.slider_drag.take().is_some()) {
             return;
         }
-        let (adjust, edit, dragging_sel, annot) = match self.session.as_ref() {
-            Some(s) => (s.adjust.is_some(), s.edit.is_some(), matches!(s.sel, Sel::Dragging { .. }), s.dragging),
+        let (adjust, edit, dragging_sel) = match self.session.as_ref() {
+            Some(s) => (s.adjust.is_some(), s.edit.is_some(), matches!(s.sel, Sel::Dragging { .. })),
             None => return,
         };
         if let Some(s) = self.session.as_mut()
@@ -1989,19 +2009,18 @@ impl App {
             self.finish_edit();
         } else if dragging_sel {
             self.finalize_selection();
-        } else if annot {
-            if let Some(s) = self.session.as_mut() {
-                s.dragging = false;
-                if s.tool != Some(Tool::Eraser) {
-                    let live = s.layer.as_ref().and_then(|l| l.live.clone());
-                    match live {
-                        Some(a) if !a.is_tiny() => self.layer_do(|l, cx| l.commit(a, cx)),
-                        _ => self.layer_do(|l, cx| l.set_live(None, cx)),
-                    }
-                }
-            }
-            self.rerender_ui();
+        } else {
+            self.finish_stroke();
         }
+    }
+
+    fn finish_stroke(&mut self) {
+        let Some(s) = self.session.as_mut().filter(|s| s.dragging) else { return };
+        s.dragging = false;
+        if s.tool != Some(Tool::Eraser) {
+            self.layer_do(Layer::finish_stroke);
+        }
+        self.rerender_ui();
     }
 
     fn on_key(&mut self, ev: &KeyEvent) {
@@ -2090,6 +2109,7 @@ impl App {
     }
 
     fn history_op(&mut self, op: fn(&mut Layer, &Ctx) -> Region) {
+        self.finish_stroke();
         self.finish_text();
         self.layer_do(op);
         self.sync_tool_to_selection();
@@ -2332,9 +2352,9 @@ impl ApplicationHandler<UserEvent> for App {
                 wake = Some(deadline);
             }
         }
-        if self.quitting && self.writes_pending() > 0 {
+        if self.quitting {
             self.quit_if_waiting(el);
-            if let Some(at) = self.quit_by.filter(|at| *at > Instant::now()) {
+            if let Some(at) = self.quit_by.filter(|at| *at > Instant::now() && self.writes_pending()) {
                 wake = Some(wake.map_or(at, |w| w.min(at)));
             }
         }
@@ -2399,6 +2419,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.writing = self.writing.saturating_sub(1);
                 self.quit_if_waiting(el);
             }
+            UserEvent::PinSaveFinished(dialog) => {
+                self.pin_saves.retain(|&token| token != dialog);
+                self.quit_if_waiting(el);
+            }
             UserEvent::RecBar(ev) => self.on_rec_bar(ev),
             UserEvent::Menu(id) => {
                 use MenuAction::*;
@@ -2414,6 +2438,7 @@ impl ApplicationHandler<UserEvent> for App {
                                 app_convert::ConvertPick::Filter(f) => w.filter = f,
                             }
                             w.window.request_redraw();
+                            self.pump_estimate();
                         }
                     }
                     Some(Pin(window, PinCmd::Convert)) => {
@@ -2474,6 +2499,9 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::ConvertProgress => {
                 if let Some(w) = &self.convert {
                     w.window.request_redraw();
+                    if !self.quitting && !w.running() {
+                        self.pump_estimate();
+                    }
                 }
                 self.quit_if_waiting(el);
             }
@@ -2565,9 +2593,9 @@ impl ApplicationHandler<UserEvent> for App {
                 match res {
                     Ok(Some((path, overwrite))) => {
                         let target = SaveTarget::chosen(path, p.params.kind.ext(), overwrite);
-                        self.end_capture();
                         self.write_shot(target, p.params, p.w, p.h, p.px);
                     }
+                    _ if self.quitting => self.end_capture(),
                     Ok(None) => {
                         drop(p);
                         self.take_foreground();
@@ -2580,6 +2608,7 @@ impl ApplicationHandler<UserEvent> for App {
                         std::thread::spawn(move || convert::message_box(&format!("Snipping couldn't open the Save dialog.\n\n{e}\n\nThe screenshot is still open.")));
                     }
                 }
+                self.quit_if_waiting(el);
             }
         }
     }
@@ -3028,6 +3057,7 @@ fn main() -> Result<()> {
         saving: 0,
         quitting: false,
         writing: 0,
+        pin_saves: Vec::new(),
         quit_by: None,
         converting: Vec::new(),
         estimating: false,

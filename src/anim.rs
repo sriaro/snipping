@@ -101,17 +101,16 @@ pub fn is_animated(path: &Path) -> bool {
 }
 
 pub fn animated_in<R: BufRead + Seek>(r: &mut R) -> bool {
-    let mut head = [0u8; 32];
-    let Ok(n) = r.read(&mut head) else {
+    let mut head = [0u8; 21];
+    if r.read_exact(&mut head[..12]).is_err() {
         return false;
-    };
-    let head = &head[..n];
-    match sniff_head(head) {
-        Some(Sniff::Gif) if r.seek_relative(-(n as i64)).is_ok() => {
+    }
+    match sniff_head(&head[..12]) {
+        Some(Sniff::Gif) if r.seek_relative(-12).is_ok() => {
             let mut budget = Budget::SCAN;
             gif_scan(r, 2, false, &mut budget).0 == 2 || budget.spent()
         }
-        Some(Sniff::Webp) => head.len() >= 21 && &head[12..16] == b"VP8X" && head[20] & 0x02 != 0,
+        Some(Sniff::Webp) => r.read_exact(&mut head[12..]).is_ok() && &head[12..16] == b"VP8X" && head[20] & 0x02 != 0,
         Some(Sniff::Avif) => &head[8..12] == b"avis",
         _ => false,
     }
@@ -294,6 +293,7 @@ fn gif_scan<R: Read + Seek>(r: &mut R, limit: usize, want_plays: bool, budget: &
                 }
             }
             0x2C => {
+                pictures += 1;
                 let (mut d, mut lzw) = ([0u8; 9], [0u8; 2]);
                 if r.read_exact(&mut d).is_err()
                     || !budget.bytes(10 + table(d[8]) as u64)
@@ -306,7 +306,6 @@ fn gif_scan<R: Read + Seek>(r: &mut R, limit: usize, want_plays: bool, budget: &
                 {
                     break;
                 }
-                pictures += 1;
             }
             _ => break,
         }
@@ -315,11 +314,9 @@ fn gif_scan<R: Read + Seek>(r: &mut R, limit: usize, want_plays: bool, budget: &
 }
 
 pub fn decode(path: &Path, sink: &mut dyn Sink, stop: &Stop) -> Result<bool> {
-    let mut head = [0u8; 16];
-    let Ok(n) = File::open(path).and_then(|mut f| f.read(&mut head)) else {
-        return Ok(false);
-    };
-    if sniff_head(&head[..n]).is_none() {
+    let mut head = [0u8; 12];
+    File::open(path)?.read_exact(&mut head)?;
+    if sniff_head(&head).is_none() {
         return Ok(false);
     }
     convert::decode_animation(path, sink, stop)
@@ -367,27 +364,35 @@ fn gif(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
         }
         held.push(buf.into_raw(), ms)?;
     }
+    if whole && held.count != pictures {
+        bail!("GIF: expected {pictures} frames, decoded {}", held.count);
+    }
     Ok(held.animated())
 }
 
 fn webp(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
-    let Some((w, h, n)) = webp_layout(bytes)? else {
+    let riff = webp_riff(bytes)?;
+    let Some((w, h, n)) = webp_layout_in(riff)? else {
         return Ok(false);
     };
     if n < 2 {
         return Ok(false);
     }
     check(w, h, n)?;
-    catch_unwind(AssertUnwindSafe(|| webp_frames(webp_riff(bytes), sink))).unwrap_or_else(|_| Err(anyhow!("WebP: the file is damaged")))
+    catch_unwind(AssertUnwindSafe(|| webp_frames(riff, (w, h, n), sink))).unwrap_or_else(|_| Err(anyhow!("WebP: the file is damaged")))
 }
 
-fn webp_riff(bytes: &[u8]) -> &[u8] {
-    let Some(header) = bytes.first_chunk::<12>() else { return &[] };
+fn webp_riff(bytes: &[u8]) -> Result<&[u8]> {
+    let Some(header) = bytes.first_chunk::<12>() else { return Ok(&[]) };
     if &header[..4] != b"RIFF" || &header[8..] != b"WEBP" {
-        return &[];
+        return Ok(&[]);
     }
     let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-    &bytes[..bytes.len().min(size.saturating_add(8))]
+    let end = size.saturating_add(8);
+    if end > bytes.len() && bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|flags| flags & 2 != 0) {
+        bail!("WebP: the animation is incomplete");
+    }
+    Ok(&bytes[..bytes.len().min(end)])
 }
 
 fn webp_chunks(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8; 4], Option<&[u8]>)> {
@@ -405,7 +410,10 @@ fn webp_chunks(mut bytes: &[u8]) -> impl Iterator<Item = (&[u8; 4], Option<&[u8]
 }
 
 pub(crate) fn webp_layout(bytes: &[u8]) -> Result<Option<(u32, u32, usize)>> {
-    let bytes = webp_riff(bytes);
+    webp_layout_in(webp_riff(bytes)?)
+}
+
+fn webp_layout_in(bytes: &[u8]) -> Result<Option<(u32, u32, usize)>> {
     let mut chunks = webp_chunks(bytes.get(12..).unwrap_or_default());
     let Some((b"VP8X", Some(extended))) = chunks.next() else { return Ok(None) };
     let Some((cw, ch)) = webp_extended_size(bytes).filter(|_| extended.len() >= 10) else { return Ok(None) };
@@ -462,20 +470,16 @@ pub(crate) fn webp_picture_size(bits: &[u8], lossy: bool) -> Option<(u32, u32)> 
     }
 }
 
-fn webp_frames(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
+fn webp_frames(bytes: &[u8], expected: (u32, u32, usize), sink: &mut dyn Sink) -> Result<bool> {
     use zenwebp::{
         decoder::LoopCount,
         mux::{BlendMethod, DisposeMethod, WebPDemuxer},
     };
-    let Ok(demux) = WebPDemuxer::new(bytes) else {
-        return Ok(false);
-    };
-    if !demux.is_animated() {
-        return Ok(false);
+    let demux = WebPDemuxer::new(bytes).map_err(|e| anyhow!("WebP: {e}"))?;
+    let (w, h, n) = expected;
+    if !demux.is_animated() || (demux.canvas_width(), demux.canvas_height(), demux.frame_count() as usize) != expected {
+        bail!("WebP: the animation does not match its frame headers");
     }
-    let (w, h) = (demux.canvas_width(), demux.canvas_height());
-    let n = demux.frame_count() as usize;
-    check(w, h, n)?;
     let plays = match demux.loop_count() {
         LoopCount::Forever => 0,
         LoopCount::Times(n) => n.get() as u32,
@@ -572,17 +576,17 @@ fn blend_over(d: &mut [u8], s: &[u8]) {
 
 fn avif_in_process(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
     let config = zenavif::DecoderConfig::new().threads(1).frame_size_limit(convert::MAX_DECODE_PIXELS.min(u32::MAX as u64) as u32);
-    let Ok(mut dec) = zenavif::AnimationDecoder::new(bytes, &config) else {
-        return Ok(false);
+    let mut dec = match zenavif::AnimationDecoder::new(bytes, &config) {
+        Ok(dec) => dec,
+        Err(e) if bytes.get(8..12) == Some(b"avis") => bail!("AVIF: {e}"),
+        Err(_) => return Ok(false),
     };
     let n = dec.info().frame_count;
     if n < 2 {
         return Ok(false);
     }
     let stated = avif_canvas(&mut Cursor::new(bytes));
-    let Ok(Some(first)) = dec.next_frame(&zenavif::Unstoppable) else {
-        return Ok(false);
-    };
+    let first = dec.next_frame(&zenavif::Unstoppable).map_err(|e| anyhow!("AVIF: {e}"))?.context("AVIF: missing first frame")?;
     let (px, w, h) = convert::pixels_to_rgba8(&first.pixels)?;
     match stated {
         None => bail!("AVIF: the file states no picture size"),
@@ -590,7 +594,7 @@ fn avif_in_process(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
         Some(_) => {}
     }
     check(w, h, n)?;
-    let mut held = Held::new(sink, w, h, 0);
+    let mut held = Held::new(sink, w, h, dec.info().loop_count);
     held.push(px, shown_ms(first.duration_ms))?;
     loop {
         match dec.next_frame(&zenavif::Unstoppable) {
@@ -601,8 +605,8 @@ fn avif_in_process(bytes: &[u8], sink: &mut dyn Sink) -> Result<bool> {
                 }
                 held.push(px, shown_ms(f.duration_ms))?;
             }
-            Ok(None) => break,
-            Err(_) if !held.animated() => return Ok(false),
+            Ok(None) if held.count == n => break,
+            Ok(None) => bail!("AVIF: expected {n} frames, decoded {}", held.count),
             Err(e) => bail!("AVIF: {e}"),
         }
     }

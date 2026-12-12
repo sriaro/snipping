@@ -1066,6 +1066,13 @@ impl Layer {
         self.refresh(cx)
     }
 
+    pub fn finish_stroke(&mut self, cx: &Ctx) -> Region {
+        match self.live.take() {
+            Some(a) if !a.is_tiny() => self.commit(a, cx),
+            _ => self.refresh(cx),
+        }
+    }
+
     pub fn commit(&mut self, mut a: Annot, cx: &Ctx) -> Region {
         if let Some(back) = self.drop_edit(cx) {
             self.redraw(Some(back), 0, cx);

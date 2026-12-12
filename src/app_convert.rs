@@ -226,7 +226,7 @@ impl App {
         self.open_convert_with(el, files, |_| {});
     }
 
-    fn open_convert_with(&mut self, el: &ActiveEventLoop, mut files: Vec<PathBuf>, fill: impl FnOnce(&mut ConvertWindow)) {
+    fn open_convert_with(&mut self, el: &ActiveEventLoop, files: Vec<PathBuf>, fill: impl FnOnce(&mut ConvertWindow)) {
         if self.session.is_some() {
             self.end_capture();
         }
@@ -236,7 +236,6 @@ impl App {
             let Ok(mut w) = ConvertWindow::new(el, self.config.theme.is_dark(), &self.config.convert) else {
                 return;
             };
-            self.look_up_files(w.id(), take(&mut files), true);
             if let Some(f) = fill.take() {
                 f(&mut w);
             }
@@ -336,6 +335,7 @@ impl App {
         };
         e.insert_str(c.encode_utf8(&mut [0; 4]));
         w.window.request_redraw();
+        self.pump_estimate();
         true
     }
 
@@ -508,15 +508,18 @@ impl App {
         }
     }
 
-    pub(crate) fn look_up_files(&self, window: WindowId, paths: Vec<PathBuf>, folders: bool) {
+    pub(crate) fn look_up_files(&mut self, window: WindowId, paths: Vec<PathBuf>, folders: bool) {
         if paths.is_empty() {
             return;
         }
         let proxy = self.proxy.clone();
-        let _ = thread::Builder::new().name("convert-look".into()).spawn(move || {
+        if let Err(e) = thread::Builder::new().name("convert-look".into()).spawn(move || {
             let paths = if folders { expand(paths, MAX_FILES) } else { paths };
             let _ = proxy.send_event(UserEvent::ConvertLooked(window, look_up(paths)));
-        });
+        }) && let Some(w) = self.convert.as_mut().filter(|w| w.id() == window) {
+            w.status = Some((format!("Cannot start reading files: {e}"), true));
+            w.window.request_redraw();
+        }
     }
 
     fn convert_dropdown(&mut self, rect: [f32; 4], entries: impl IntoIterator<Item = (&'static str, ConvertPick)>) {
@@ -579,18 +582,12 @@ impl App {
                 return;
             }
         };
-        w.status = None;
-        for (i, f) in w.files.iter_mut().enumerate() {
-            (f.status, f.slot) = (Status::Waiting, Some(i));
-        }
         let items: Vec<Source> = w.files.iter().map(|f| f.src.clone()).collect();
-        let progress = Progress::new(items.len());
-        w.progress = Some(progress.clone());
+        let batch = Progress::new(items.len());
+        let progress = batch.clone();
         let threads = w.threads;
         w.window.request_redraw();
-        self.converting.retain(|p| !p.ended.load(Relaxed));
-        self.converting.push(progress.clone());
-        thread::spawn(move || {
+        if let Err(e) = thread::Builder::new().name("convert-batch".into()).spawn(move || {
             let notify = || {
                 let _ = proxy.send_event(UserEvent::ConvertProgress);
             };
@@ -602,6 +599,16 @@ impl App {
             }
             progress.ended.store(true, Relaxed);
             notify();
-        });
+        }) {
+            w.status = Some((format!("Cannot start conversion: {e}"), true));
+            return;
+        }
+        w.status = None;
+        for (i, f) in w.files.iter_mut().enumerate() {
+            (f.status, f.slot) = (Status::Waiting, Some(i));
+        }
+        w.progress = Some(batch.clone());
+        self.converting.retain(|p| !p.ended.load(Relaxed));
+        self.converting.push(batch);
     }
 }

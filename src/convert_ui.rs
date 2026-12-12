@@ -278,9 +278,10 @@ impl EstimateJob {
                 if let Some(o) = e.original.filter(|o| *o > 0) {
                     s += &format!(" ({}% of the original)", (e.bytes * 100 + o / 2) / o);
                 }
-                match e.psnr {
-                    None => s += " \u{b7} identical pixels",
-                    Some(db) => s += &format!(" \u{b7} {db:.1} dB"),
+                match e.comparison {
+                    PixelComparison::Unavailable => {}
+                    PixelComparison::Identical => s += " \u{b7} identical 8-bit pixels",
+                    PixelComparison::Psnr(db) => s += &format!(" \u{b7} {db:.1} dB"),
                 }
                 s
             }
@@ -502,9 +503,13 @@ impl ConvertWindow {
         self.progress.as_ref().is_some_and(|p| !p.ended.load(Ordering::Relaxed))
     }
 
+    fn file_slots(&self) -> usize {
+        MAX_FILES.saturating_sub(self.files.len() + self.other.files.len())
+    }
+
     pub fn add_looked(&mut self, looked: Looked) {
         let (mut on_show, mut on_other) = (0, 0);
-        let mut room = MAX_FILES.saturating_sub(self.files.len() + self.other.files.len());
+        let mut room = self.file_slots();
         let mut full = false;
         for (p, facts) in looked {
             let Some((size, animated, dims)) = facts else {
@@ -579,6 +584,10 @@ impl ConvertWindow {
     }
 
     pub fn add_pixels(&mut self, rgba: Arc<Vec<u8>>, w: u32, h: u32, name: String, dir: Option<PathBuf>) {
+        if self.file_slots() == 0 {
+            self.status = Some((format!("The list holds {MAX_FILES} files at most"), true));
+            return;
+        }
         let info = format!("{w} x {h}  \u{b7}  pinned image");
         let row = FileRow { src: Source::Pixels { rgba, w, h, name: name.clone(), dir }, name, info, status: Status::Waiting, slot: None };
         if self.animation {

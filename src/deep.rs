@@ -204,13 +204,14 @@ pub fn resize(mut d: Deep, mode: ResizeMode, filter: ResizeFilter) -> Result<Dee
         let mut src = Image::from_slice_u8(w, h, bytemuck::cast_slice_mut::<u16, u8>(&mut d.px), PixelType::U16x4).map_err(resize_err)?;
         let mut dst = Image::from_slice_u8(nw, nh, bytemuck::cast_slice_mut::<u16, u8>(&mut px), PixelType::U16x4).map_err(resize_err)?;
         let muldiv = MulDiv::default();
-        if d.alpha {
+        let premultiply = filter != ResizeFilter::Nearest && d.alpha;
+        if premultiply {
             muldiv.multiply_alpha_inplace_typed(&mut src.image_view_mut::<U16x4>().ok_or_else(pt)?).map_err(resize_err)?;
         }
         let from = src.image_view::<U16x4>().ok_or_else(pt)?;
         let mut to = dst.image_view_mut::<U16x4>().ok_or_else(pt)?;
         Resizer::new().resize_typed(&from, &mut to, &ResizeOptions::new().resize_alg(resize_alg(filter)).use_alpha(false)).map_err(resize_err)?;
-        if d.alpha {
+        if premultiply {
             muldiv.divide_alpha_inplace_typed(&mut to).map_err(resize_err)?;
         }
     }
