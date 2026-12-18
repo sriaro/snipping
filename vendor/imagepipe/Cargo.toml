@@ -1,0 +1,29 @@
+[package]
+edition = "2018"
+name = "imagepipe"
+version = "0.5.1"
+authors = ["Pedro Côrte-Real <pedro@pedrocr.net>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "An image processing pipeline"
+documentation = "https://docs.rs/imagepipe/"
+categories = ["multimedia::images"]
+license = "LGPL-3.0-only"
+repository = "https://github.com/pedrocr/imagepipe"
+
+[lib]
+name = "imagepipe"
+path = "src/lib.rs"
+
+[dependencies.lazy_static]
+version = "1"
+
+[dependencies.rawloader]
+version = "0.37"
+
+[dependencies.rayon]
+version = "1"
